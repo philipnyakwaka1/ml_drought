@@ -85,7 +85,7 @@ class MODISNDVIPreprocessor(BasePreProcessor):
             (
                 name
                 for name in ds.data_vars
-                if name.lower() == "ndvi"
+                if name.lower() == "modis_ndvi"
             ),
             None,
         )
