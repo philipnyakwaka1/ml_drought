@@ -43,8 +43,8 @@ class EALSTMDataEngineer:
 
     def engineer(
         self,
-        test_years: Union[int, List[int]] = [2024, 2025],
-        val_years: Union[int, List[int]] = [2023],
+        test_years: Union[int, List[int]] = [2023, 2024, 2025],
+        val_years: Union[int, List[int]] = [2020, 2021, 2022],
         target_variable: str = "modis_VCI3M",
         pred_months: int = 3,
         expected_length: Optional[int] = 3,

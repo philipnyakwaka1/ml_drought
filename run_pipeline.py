@@ -61,7 +61,7 @@ def preprocess(data_folder, dataset_name):
             regrid=regrid,
             regrid_method="bilinear" if regrid else None,
             rolling_window=3,
-            reference_period=('2002', '2022'),
+            reference_period=('2002', '2019'),
             cleanup=False,
         )
     elif dataset_name == "srtm":
