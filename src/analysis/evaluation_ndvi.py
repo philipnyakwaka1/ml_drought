@@ -467,3 +467,237 @@ class ModelEvaluator:
             embeddings = model.get_static_embeddings(x_s_valid).cpu().numpy()
 
         kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+        labels = kmeans.fit_predict(embeddings)
+        print(
+            f"Clustered {len(embeddings)} Kenyan static pixel embeddings into {n_clusters} regimes."
+        )
+
+        cluster_grid = np.full((n_lat * n_lon,), np.nan, dtype=np.float32)
+        cluster_grid[valid_mask] = labels
+        cluster_grid = cluster_grid.reshape(n_lat, n_lon)
+
+        fig, ax = plt.subplots(figsize=(8.2, 8.8), dpi=220)
+        cmap = plt.get_cmap("Set2", n_clusters)
+
+        im = ax.pcolormesh(
+            lons,
+            lats,
+            cluster_grid,
+            cmap=cmap,
+            vmin=-0.5,
+            vmax=n_clusters - 0.5,
+            shading="auto",
+        )
+
+        if self.all_counties_gdf is not None:
+            self.all_counties_gdf.boundary.plot(
+                ax=ax, color="#374151", linewidth=0.45, alpha=0.75
+            )
+            gpd.GeoSeries([self.kenya_boundary], crs="EPSG:4326").boundary.plot(
+                ax=ax, color="#111827", linewidth=1.3
+            )
+            minx, miny, maxx, maxy = self.kenya_boundary.bounds
+            pad = 0.25
+            ax.set_xlim(minx - pad, maxx + pad)
+            ax.set_ylim(miny - pad, maxy + pad)
+
+        cbar = plt.colorbar(
+            im, ax=ax, ticks=range(n_clusters), fraction=0.042, pad=0.03
+        )
+        cbar.ax.set_yticklabels([f"Regime {i + 1}" for i in range(n_clusters)])
+        cbar.set_label("Learned Static Input-Gate Cluster", fontsize=10)
+
+        ax.set_title(
+            "EA-LSTM Static Embedding Clusters (NDVI Model, Cropped to Kenya)",
+            fontsize=12,
+            fontweight="bold",
+        )
+        ax.set_xlabel("Longitude (°E)")
+        ax.set_ylabel("Latitude (°N)")
+        ax.grid(True, linestyle=":", alpha=0.35)
+        plt.tight_layout()
+        plt.savefig(
+            self.analysis_dir / "static_clusters_map.png", dpi=220, bbox_inches="tight"
+        )
+        plt.close(fig)
+        return cluster_grid
+
+    def compute_shap_ranking(
+        self,
+        model: nn.Module,
+        feature_names: Optional[List[str]] = None,
+        num_samples: int = 200,
+        include_month_onehot: bool = False,
+    ) -> pd.DataFrame:
+        if shap is None:
+            raise ImportError("Install `shap` (`pip install shap`) to run SHAP attribution.")
+
+        test_dir = self.data_path / "features" / self.experiment / "test"
+        test_folders = sorted([
+            f
+            for f in test_dir.iterdir()
+            if (f / "x.nc").exists() and (f / "y.nc").exists()
+        ])
+        sample_x = test_folders[0] / "x.nc"
+
+        loader = EALSTMDataLoader(
+            data_path=self.data_path,
+            mode="test",
+            experiment=self.experiment,
+            batch_size=512,
+            shuffle=False,
+            device=str(self.device),
+        )
+
+        # Stratified multi-month sampling across all test months so broadcasted
+        # national Spatial Mean channels retain their inter-monthly variance
+        target_pool = max(num_samples * 2, 400)
+        per_month_cap = max(12, int(np.ceil(target_pool / max(1, len(test_folders)))))
+        rng = np.random.default_rng(42)
+
+        xd_chunks, xs_chunks = [], []
+        for folder in test_folders:
+            data = loader._extract_pairs(folder)
+            n_avail = data.historical.shape[0]
+            if n_avail == 0:
+                continue
+            take = min(per_month_cap, n_avail)
+            idx = rng.choice(n_avail, size=take, replace=False)
+            xd_chunks.append(torch.from_numpy(data.historical[idx]).float())
+            xs_chunks.append(torch.from_numpy(data.static[idx]).float())
+
+        xd_all = torch.cat(xd_chunks, dim=0)
+        xs_all = torch.cat(xs_chunks, dim=0)
+
+        perm = rng.choice(
+            xd_all.shape[0], size=min(target_pool, xd_all.shape[0]), replace=False
+        )
+        n_bg = min(100, len(perm) // 2)
+        n_eval = min(num_samples, len(perm) - n_bg)
+
+        bg_idx = perm[:n_bg]
+        ev_idx = perm[n_bg : n_bg + n_eval]
+
+        xd_bg = xd_all[bg_idx].to(self.device)
+        xs_bg = xs_all[bg_idx].to(self.device)
+        xd_ev = xd_all[ev_idx].to(self.device)
+        xs_ev = xs_all[ev_idx].to(self.device)
+
+        dynamic_dim = xd_ev.shape[-1]
+        if feature_names is not None and len(feature_names) >= dynamic_dim:
+            dyn_names = list(feature_names[:dynamic_dim])
+            is_month = np.array(
+                [n.lower().startswith("month") for n in dyn_names], dtype=bool
+            )
+        else:
+            dyn_names, is_month = self._resolve_dynamic_names(sample_x, dynamic_dim)
+
+        model.eval()
+        wrapper_bg = DynamicSHAPWrapper(model, xs_bg)
+        explainer = shap.GradientExplainer(wrapper_bg, xd_bg)
+
+        wrapper_bg.x_static_fixed = xs_ev
+        shap_vals = explainer.shap_values(xd_ev)
+        if isinstance(shap_vals, list):
+            shap_vals = shap_vals[0]
+        if shap_vals.ndim == 4:
+            shap_vals = shap_vals.squeeze(-1)
+
+        mean_abs_shap = np.mean(np.abs(shap_vals), axis=(0, 1))
+
+        df = pd.DataFrame({
+            "feature": dyn_names,
+            "mean_abs_shap": mean_abs_shap,
+            "is_month_onehot": is_month,
+        })
+
+        if not include_month_onehot:
+            df = df[~df["is_month_onehot"]].copy()
+
+        df = df.sort_values("mean_abs_shap", ascending=False).reset_index(drop=True)
+        df.to_csv(self.analysis_dir / "shap_dynamic_ranking.csv", index=False)
+
+        top_pairs = [
+            (row["feature"], round(float(row["mean_abs_shap"]), 4))
+            for _, row in df.head(5).iterrows()
+        ]
+        print(f"Dynamic-only SHAP ranking (NDVI) generated successfully. Top 5: {top_pairs}")
+
+        plot_df = df.iloc[::-1]
+        colors = [
+            "#0D9488" if "Spatial Mean" in f else "#15803D"
+            for f in plot_df["feature"]
+        ]
+
+        fig, ax = plt.subplots(figsize=(9.5, 6.2), dpi=220)
+        bars = ax.barh(
+            plot_df["feature"], plot_df["mean_abs_shap"], color=colors, height=0.72
+        )
+        ax.set_xlabel(
+            "Mean |SHAP Value| Across Antecedent Timesteps (t-3, t-2, t-1)",
+            fontsize=10,
+        )
+        ax.set_title(
+            "Dynamic Feature Importance — NDVI Forecast (EA-LSTM SHAP Attribution)",
+            fontsize=12,
+            fontweight="bold",
+        )
+        ax.grid(axis="x", linestyle=":", alpha=0.5)
+
+        for bar in bars:
+            w = bar.get_width()
+            ax.text(
+                w + max(plot_df["mean_abs_shap"]) * 0.012,
+                bar.get_y() + bar.get_height() / 2,
+                f"{w:.4f}",
+                va="center",
+                fontsize=8.2,
+                color="#1F2937",
+            )
+        ax.set_xlim(0, max(plot_df["mean_abs_shap"]) * 1.14)
+
+        plt.tight_layout()
+        plt.savefig(
+            self.analysis_dir / "shap_importance_ranking.png",
+            dpi=220,
+            bbox_inches="tight",
+        )
+        plt.close(fig)
+        return df
+
+    def _plot_scatter(
+        self, obs: np.ndarray, pred: np.ndarray, rmse: float, r2: float
+    ) -> None:
+        in_bounds = (
+            (obs >= -0.1) & (obs <= 1.0) & (pred >= -0.1) & (pred <= 1.0)
+        )
+        ox, py = obs[in_bounds], pred[in_bounds]
+
+        fig, ax = plt.subplots(figsize=(7.0, 6.2), dpi=220)
+        hb = ax.hexbin(
+            ox,
+            py,
+            gridsize=55,
+            extent=(-0.1, 1.0, -0.1, 1.0),
+            cmap="viridis",
+            mincnt=1,
+            bins="log",
+        )
+        plt.colorbar(hb, ax=ax, fraction=0.046, pad=0.04, label="log10(Pixel Count)")
+        ax.plot([-0.1, 1.0], [-0.1, 1.0], "r--", linewidth=1.4, label="1:1 Line")
+        ax.set_xlim(-0.1, 1.0)
+        ax.set_ylim(-0.1, 1.0)
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xlabel("Observed NDVI")
+        ax.set_ylabel("Predicted NDVI")
+        ax.set_title(
+            f"Holdout Test Scatter — NDVI (Pixel-Level)\nRMSE = {rmse:.4f} | $R^2$ = {r2:.3f}",
+            fontweight="bold",
+        )
+        ax.legend(loc="upper left")
+        ax.grid(True, linestyle=":", alpha=0.4)
+        plt.tight_layout()
+        plt.savefig(
+            self.analysis_dir / "scatter_obs_pred.png", dpi=220, bbox_inches="tight"
+        )
+        plt.close(fig)
