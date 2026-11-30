@@ -98,12 +98,12 @@ def check_raw_files(dataset_name, raw_folder, GEE_exports_folder):
 		print(f"Raw folder {raw_folder} does not exist or contains no NetCDF files.")
 		print(f"Converting GeoTIFF files from {GEE_exports_folder} to NetCDF format...")
 		raw_folder.mkdir(parents=True, exist_ok=True)
-	if GEE_exports_folder.exists() and list(GEE_exports_folder.glob("*.tif")):
-		convert_tif_to_netcdf(
-			dataset_name=dataset_name,
-			input_tif_folder=GEE_exports_folder,
-			output_nc_folder=raw_folder,
-		)
-	else:
-		print(f"""No GeoTIFF files found in {GEE_exports_folder}. Please check the that folder
-              exists and contains GeoTIFF files.""")
+		if GEE_exports_folder.exists() and list(GEE_exports_folder.glob("*.tif")):
+			convert_tif_to_netcdf(
+				dataset_name='ndvi' if dataset_name == 'modis_ndvi' else dataset_name,
+				input_tif_folder=GEE_exports_folder,
+				output_nc_folder=raw_folder,
+			)
+		else:
+			print(f"""No GeoTIFF files found in {GEE_exports_folder}. Please check the that folder
+				exists and contains GeoTIFF files.""")
