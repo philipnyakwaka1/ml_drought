@@ -44,11 +44,11 @@ class EALSTMDataLoader:
         self,
         data_path: Union[str, Path] = Path("data"),
         mode: str = "train",
-        experiment: str = "one_month_forecast",
+        experiment: str = "one_month_forecast_VCI3M",
         batch_size: int = 256,
         shuffle: bool = True,
         normalize: bool = True,
-        monthly_aggs: bool = False,
+        monthly_aggs: bool = True,
         pred_months: Optional[List[int]] = None,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
     ) -> None:

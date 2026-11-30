@@ -152,15 +152,17 @@ class EARecurrentModel:
         rnn_dropout: float = 0.25,
         learning_rate: float = 1e-3,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        experiment: str = "one_month_forecast_VCI3M",
     ):
         self.data_path = Path(data_path)
         self.hidden_size = hidden_size
         self.rnn_dropout = rnn_dropout
         self.learning_rate = learning_rate
         self.device = torch.device(device)
+        self.experiment = experiment
 
         self.model_dir = (
-            self.data_path / "models" / "one_month_forecast" / "ealstm"
+            self.data_path / "models" / self.experiment / "ealstm"
         )
         self.model_dir.mkdir(parents=True, exist_ok=True)
         self.model: Optional[EALSTMNetwork] = None
@@ -187,6 +189,7 @@ class EARecurrentModel:
             batch_size=batch_size,
             shuffle=True,
             device=str(self.device),
+            experiment=self.experiment,
         )
 
         val_loader = EALSTMDataLoader(
@@ -195,6 +198,7 @@ class EARecurrentModel:
             batch_size=batch_size,
             shuffle=False,
             device=str(self.device),
+            experiment=self.experiment,
         )
 
         first_batch = next(train_loader.get_batches())
@@ -207,7 +211,7 @@ class EARecurrentModel:
         # Unweighted Smooth L1 loss per Lees et al. (2022)
         criterion = nn.SmoothL1Loss()
 
-        best_val_rmse = float("inf")
+        best_val_loss = float("inf")
         epochs_no_improve = 0
 
         print(
@@ -227,29 +231,35 @@ class EARecurrentModel:
 
             self.model.eval()
             val_losses = []
+            val_mses = []
             with torch.no_grad():
                 for x_d, x_s, _, y in val_loader.get_batches():
                     pred = self.model(x_d, x_s)
-                    v_loss = F.mse_loss(pred, y)
+                    v_loss = criterion(pred, y)
+                    v_mse = F.mse_loss(pred, y)
                     val_losses.append(v_loss.item())
+                    val_mses.append(v_mse.item())
 
             avg_train_loss = np.mean(train_losses)
+            avg_val_loss = (
+                np.mean(val_losses) if val_losses else float("nan")
+            )
             avg_val_rmse = (
-                math.sqrt(np.mean(val_losses)) if val_losses else float("nan")
+                math.sqrt(np.mean(val_mses)) if val_mses else float("nan")
             )
 
             print(
-                f"Epoch {epoch:03d} | Train Smooth L1: {avg_train_loss:.4f} | Val RMSE: {avg_val_rmse:.4f}"
+                f"Epoch {epoch:03d} | Train Smooth L1: {avg_train_loss:.4f} | Val Smooth L1: {avg_val_loss:.4f} | Val RMSE: {avg_val_rmse:.4f}"
             )
 
-            if avg_val_rmse < best_val_rmse:
-                best_val_rmse = avg_val_rmse
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
                 epochs_no_improve = 0
                 torch.save(
                     self.model.state_dict(), self.model_dir / "best_model.pt"
                 )
                 print(
-                    f"--> Saved best model weights (Val RMSE: {best_val_rmse:.4f})"
+                    f"--> Saved best model weights (Val Smooth L1: {best_val_loss:.4f} | Val RMSE: {avg_val_rmse:.4f})"
                 )
             else:
                 epochs_no_improve += 1

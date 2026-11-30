@@ -17,15 +17,17 @@ import xarray as xr
 
 
 class EALSTMDataEngineer:
-    name = "one_month_forecast"
+    name = "one_month_forecast_VCI3M"
 
     def __init__(
         self,
         data_folder: Union[str, Path] = Path("data"),
         process_static: bool = True,
+        name: Optional[str] = None,
     ) -> None:
         self.data_folder = Path(data_folder)
         self.process_static = process_static
+        self.name = name if name is not None else self.name
 
         self.interim_folder = self.data_folder / "interim"
         assert self.interim_folder.exists(), (
@@ -93,10 +95,28 @@ class EALSTMDataEngineer:
             # Drop spatial_ref CRS variable present in GEE exports
             if "spatial_ref" in ds.data_vars or "spatial_ref" in ds.coords:
                 ds = ds.drop_vars("spatial_ref", errors="ignore")
-            if "ndvi" in ds.data_vars or "ndvi" in ds.coords:
-                ds = ds.drop_vars("ndvi", errors="ignore")
-            if "modis_VCI" in ds.data_vars or "modis_VCI" in ds.coords:
-                ds = ds.drop_vars("modis_VCI", errors="ignore")
+
+            """drop 'ndvi, 'modis_VCI', or 'modis_VCI3M' dependent on the experiment,
+            if present, to avoid duplication"""
+
+            if self.name.lower().endswith("vci3m"):
+                if "modis_VCI" in ds.data_vars or "modis_VCI" in ds.coords:
+                    ds = ds.drop_vars("modis_VCI", errors="ignore")
+                if "ndvi" in ds.data_vars or "ndvi" in ds.coords:
+                    ds = ds.drop_vars("ndvi", errors="ignore")
+
+            if self.name.lower().endswith("vci"):
+                if "modis_VCI3M" in ds.data_vars or "modis_VCI3M" in ds.coords:
+                    ds = ds.drop_vars("modis_VCI3M", errors="ignore")
+                if "ndvi" in ds.data_vars or "ndvi" in ds.coords:
+                    ds = ds.drop_vars("ndvi", errors="ignore")
+
+            if self.name.lower().endswith("ndvi"):
+                if "modis_VCI3M" in ds.data_vars or "modis_VCI3M" in ds.coords:
+                    ds = ds.drop_vars("modis_VCI3M", errors="ignore")
+                if "modis_VCI" in ds.data_vars or "modis_VCI" in ds.coords:
+                    ds = ds.drop_vars("modis_VCI", errors="ignore")
+
             datasets.append(ds)
 
         base_ds = datasets[0]
