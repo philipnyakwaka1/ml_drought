@@ -35,7 +35,6 @@ except ImportError:
 
 from src.models.dataloader import EALSTMDataLoader
 
-# Publication-ready display names matching Lees et al. (2022) Figure 11
 DYNAMIC_DISPLAY_NAMES: Dict[str, str] = {
     "modis_VCI3M": "VCI3M",
     "modis_VCI": "VCI1M",
@@ -145,11 +144,6 @@ class ModelEvaluator:
         Optional[gpd.GeoDataFrame],
         Dict[str, shapely.Geometry],
     ]:
-        """
-        Loads all administrative polygons from `counties_path`, dissolves them into
-        the full Kenyan national boundary for spatial cropping, and extracts the
-        requested `target_counties` (case-insensitive) for regional time series.
-        """
         if self.counties_path is None or not self.counties_path.exists():
             print(f"[Warning] County boundary file not found: {self.counties_path}")
             return None, None, None, {}
@@ -158,7 +152,6 @@ class ModelEvaluator:
         if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
             gdf = gdf.to_crs(epsg=4326)
 
-        # Auto-detect county name column if not explicitly set
         col = self.county_name_col
         if col is None or col not in gdf.columns:
             candidates = [
@@ -176,14 +169,12 @@ class ModelEvaluator:
 
         gdf[col] = gdf[col].astype(str).str.strip()
 
-        # Dissolve ALL available polygons into the national clipping boundary
         kenya_geom = (
             gdf.geometry.union_all()
             if hasattr(gdf.geometry, "union_all")
             else gdf.geometry.unary_union
         )
 
-        # Match target counties case-insensitively (handles e.g. 'Homa Bay' vs 'Homabay')
         def _norm_name(s: str) -> str:
             return "".join(ch.lower() for ch in str(s) if ch.isalnum())
 
@@ -220,11 +211,6 @@ class ModelEvaluator:
     def _resolve_dynamic_names(
         self, sample_x_path: Path, dynamic_dim: int
     ) -> Tuple[List[str], np.ndarray]:
-        """
-        Inspects `x.nc` to reconstruct exact DataLoader dynamic channel names
-        (handling both `monthly_aggs=True` and `monthly_aggs=False`) and flags
-        the 11 one-hot calendar-month channels.
-        """
         with xr.open_dataset(sample_x_path) as x_ds:
             raw_dyn_vars = [v for v in x_ds.data_vars if v != "spatial_ref"]
 
@@ -257,9 +243,6 @@ class ModelEvaluator:
 
         return names[:dynamic_dim], np.array(is_month[:dynamic_dim], dtype=bool)
 
-    # ==========================================================================
-    # 1. PIXEL-LEVEL & COUNTY-LEVEL HOLDOUT TEST EVALUATION
-    # ==========================================================================
     def evaluate_test_set(self, model: nn.Module) -> Dict[str, object]:
         model.eval()
         test_dir = self.data_path / "features" / self.experiment / "test"
@@ -281,7 +264,6 @@ class ModelEvaluator:
         all_obs, all_pred = [], []
         county_records: List[Dict[str, object]] = []
 
-        # Precompute pixel-in-county masks once on the master grid
         county_masks: Dict[str, np.ndarray] = {}
         with xr.open_dataset(test_folders[0] / "x.nc") as ref_x:
             lats = ref_x.lat.values
@@ -316,15 +298,13 @@ class ModelEvaluator:
                 all_obs.append(obs)
                 all_pred.append(pred)
 
-                # Polygon-based county spatial aggregation for this target month
                 if county_masks:
                     yr, mo = map(int, folder.name.split("_"))
                     dt = pd.Timestamp(year=yr, month=mo, day=1)
-                    # Map valid pixels back onto full (n_lat * n_lon) grid
                     full_obs = np.full(flat_lats.shape, np.nan, dtype=np.float64)
                     full_pred = np.full(flat_lats.shape, np.nan, dtype=np.float64)
-                    lat_idx = np.searchsorted(lats, data.latlons[:, 0])
-                    lon_idx = np.searchsorted(lons, data.latlons[:, 1])
+                    lat_idx = np.abs(lats[None, :] - data.latlons[:, 0:1]).argmin(axis=1)
+                    lon_idx = np.abs(lons[None, :] - data.latlons[:, 1:2]).argmin(axis=1)
                     flat_idx = lat_idx * len(lons) + lon_idx
                     full_obs[flat_idx] = obs
                     full_pred[flat_idx] = pred
@@ -361,11 +341,8 @@ class ModelEvaluator:
 
         self._plot_scatter(obs_vec, pred_vec, rmse, r2)
         self._plot_confusion_matrix(obs_cls, pred_cls, exact_acc, within_one_acc)
-
-        # Static embedding clustering (cropped to Kenyan administrative boundary)
         self.cluster_static_embeddings(model, n_clusters=4)
 
-        # County-level time series & polygon metrics
         county_df = pd.DataFrame(county_records)
         county_r2 = self.evaluate_counties(county_df)
 
@@ -380,9 +357,6 @@ class ModelEvaluator:
             "county_df": county_df,
         }
 
-    # ==========================================================================
-    # 2. COUNTY POLYGON TIME-SERIES EVALUATION (ASAL + WET/COASTAL COUNTIES)
-    # ==========================================================================
     def evaluate_counties(self, county_df: pd.DataFrame) -> Dict[str, float]:
         if county_df.empty:
             print("[Warning] No county time-series records generated.")
@@ -412,7 +386,6 @@ class ModelEvaluator:
         )
         print(f"County-level evaluation completed (polygon). R2 summary: {r2_summary}")
 
-        # Dynamic multi-panel subplot layout (handles 4, 7, or any N counties cleanly)
         n_c = len(counties)
         ncols = 2 if n_c > 1 else 1
         nrows = int(np.ceil(n_c / ncols))
@@ -425,7 +398,6 @@ class ModelEvaluator:
             ax = axes_flat[idx]
             sub = county_df[county_df["county"] == cname].sort_values("date")
 
-            # NDMA drought alert shading bands
             ax.axhspan(0, 10, color="#991B1B", alpha=0.10)
             ax.axhspan(10, 20, color="#DC2626", alpha=0.08)
             ax.axhspan(20, 35, color="#F59E0B", alpha=0.08)
@@ -479,16 +451,9 @@ class ModelEvaluator:
         plt.close(fig)
         return r2_summary
 
-    # ==========================================================================
-    # 3. STATIC EMBEDDING K-MEANS CLUSTERING (CROPPED TO KENYA BOUNDARY)
-    # ==========================================================================
     def cluster_static_embeddings(
         self, model: nn.Module, n_clusters: int = 4
     ) -> np.ndarray:
-        """
-        Clusters the 64-D EA-LSTM static input-gate embeddings (Lees et al. Sec. 3.2)
-        and crops the spatial regime map strictly inside the Kenyan administrative boundary.
-        """
         static_file = self.data_path / "features/static/data.nc"
         static_norm_path = self.data_path / "features/static/normalizing_dict.pkl"
         with static_norm_path.open("rb") as f:
@@ -514,7 +479,6 @@ class ModelEvaluator:
         flat_lons = lon_grid.flatten()
         flat_lats = lat_grid.flatten()
 
-        # Crop strictly to Kenyan administrative boundary polygon
         if self.kenya_boundary is not None:
             if hasattr(shapely, "contains_xy"):
                 in_kenya = shapely.contains_xy(
@@ -558,7 +522,6 @@ class ModelEvaluator:
             shading="auto",
         )
 
-        # Overlay internal county borders and bold national Kenya outline
         if self.all_counties_gdf is not None:
             self.all_counties_gdf.boundary.plot(
                 ax=ax, color="#374151", linewidth=0.45, alpha=0.75
@@ -592,9 +555,6 @@ class ModelEvaluator:
         plt.close(fig)
         return cluster_grid
 
-    # ==========================================================================
-    # 4. DYNAMIC-ONLY SHAP FEATURE ATTRIBUTION (LEES ET AL. SEC. 3.3 / FIG. 11)
-    # ==========================================================================
     def compute_shap_ranking(
         self,
         model: nn.Module,
@@ -602,11 +562,6 @@ class ModelEvaluator:
         num_samples: int = 200,
         include_month_onehot: bool = False,
     ) -> pd.DataFrame:
-        """
-        Computes mean |SHAP| exclusively over dynamic predictors `x_d` (holding
-        `x_s` fixed per sample) averaged across lag timesteps t-3, t-2, t-1,
-        mirroring Lees et al. (2022) Section 3.3 and Figure 11.
-        """
         if shap is None:
             raise ImportError("Install `shap` (`pip install shap`) to run SHAP attribution.")
 
@@ -624,7 +579,6 @@ class ModelEvaluator:
             device=str(self.device),
         )
 
-        # Collect a stratified sample across multiple test months
         xd_chunks, xs_chunks = [], []
         collected = 0
         target_pool = max(num_samples * 2, 400)
@@ -662,20 +616,17 @@ class ModelEvaluator:
         else:
             dyn_names, is_month = self._resolve_dynamic_names(sample_x, dynamic_dim)
 
-        # Wrap model to attribute strictly to dynamic tensor `x_d`
         model.eval()
         wrapper_bg = DynamicSHAPWrapper(model, xs_bg)
         explainer = shap.GradientExplainer(wrapper_bg, xd_bg)
 
-        # Swap fixed static context to evaluation pixels before explaining `xd_ev`
         wrapper_bg.x_static_fixed = xs_ev
         shap_vals = explainer.shap_values(xd_ev)
         if isinstance(shap_vals, list):
             shap_vals = shap_vals[0]
         if shap_vals.ndim == 4:
-            shap_vals = shap_vals.squeeze(-1)  # (N, seq_len, dynamic_dim)
+            shap_vals = shap_vals.squeeze(-1)
 
-        # Mean |SHAP| over samples and antecedent timesteps t-3, t-2, t-1 (Lees et al. Fig. 11)
         mean_abs_shap = np.mean(np.abs(shap_vals), axis=(0, 1))
 
         df = pd.DataFrame({
@@ -696,7 +647,6 @@ class ModelEvaluator:
         ]
         print(f"Dynamic-only SHAP ranking generated successfully. Top 5: {top_pairs}")
 
-        # Horizontal bar chart matching Lees et al. (2022) Figure 11
         plot_df = df.iloc[::-1]
         colors = [
             "#0D9488" if "Spatial Mean" in f else "#1D4ED8"
@@ -739,24 +689,29 @@ class ModelEvaluator:
         plt.close(fig)
         return df
 
-    # ==========================================================================
-    # 5. SCATTER & NDMA CONFUSION MATRIX PLOTS
-    # ==========================================================================
     def _plot_scatter(
         self, obs: np.ndarray, pred: np.ndarray, rmse: float, r2: float
     ) -> None:
-        rng = np.random.default_rng(42)
-        if len(obs) > 25000:
-            idx = rng.choice(len(obs), 25000, replace=False)
-            ox, py = obs[idx], pred[idx]
-        else:
-            ox, py = obs, pred
+        in_bounds = (
+            (obs >= -10.0) & (obs <= 120.0) & (pred >= -10.0) & (pred <= 120.0)
+        )
+        ox, py = obs[in_bounds], pred[in_bounds]
 
-        fig, ax = plt.subplots(figsize=(6.8, 6.2), dpi=220)
-        ax.hexbin(ox, py, gridsize=55, cmap="viridis", mincnt=1, bins="log")
-        ax.plot([0, 100], [0, 100], "r--", linewidth=1.4, label="1:1 Line")
+        fig, ax = plt.subplots(figsize=(7.0, 6.2), dpi=220)
+        hb = ax.hexbin(
+            ox,
+            py,
+            gridsize=55,
+            extent=(-10, 120, -10, 120),
+            cmap="viridis",
+            mincnt=1,
+            bins="log",
+        )
+        plt.colorbar(hb, ax=ax, fraction=0.046, pad=0.04, label="log10(Pixel Count)")
+        ax.plot([-10, 120], [-10, 120], "r--", linewidth=1.4, label="1:1 Line")
         ax.set_xlim(-10, 120)
         ax.set_ylim(-10, 120)
+        ax.set_aspect("equal", adjustable="box")
         ax.set_xlabel("Observed VCI3M (%)")
         ax.set_ylabel("Predicted VCI3M (%)")
         ax.set_title(
@@ -778,7 +733,12 @@ class ModelEvaluator:
         exact_acc: float,
         within_one_acc: float,
     ) -> None:
-        cm = confusion_matrix(obs_cls, pred_cls, labels=[0, 1, 2, 3, 4], normalize="true") * 100.0
+        cm = (
+            confusion_matrix(
+                obs_cls, pred_cls, labels=[0, 1, 2, 3, 4], normalize="true"
+            )
+            * 100.0
+        )
         fig, ax = plt.subplots(figsize=(7.2, 6.0), dpi=220)
         im = ax.imshow(cm, cmap="Blues", vmin=0, vmax=100)
         plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Row %")
