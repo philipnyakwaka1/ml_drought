@@ -566,33 +566,42 @@ class ModelEvaluator:
             raise ImportError("Install `shap` (`pip install shap`) to run SHAP attribution.")
 
         test_dir = self.data_path / "features" / self.experiment / "test"
-        sample_x = sorted([
-            f / "x.nc" for f in test_dir.iterdir() if (f / "x.nc").exists()
-        ])[0]
+        test_folders = sorted([
+            f
+            for f in test_dir.iterdir()
+            if (f / "x.nc").exists() and (f / "y.nc").exists()
+        ])
+        sample_x = test_folders[0] / "x.nc"
 
         loader = EALSTMDataLoader(
             data_path=self.data_path,
             mode="test",
             experiment=self.experiment,
             batch_size=512,
-            shuffle=True,
+            shuffle=False,
             device=str(self.device),
         )
 
-        xd_chunks, xs_chunks = [], []
-        collected = 0
+        # Stratified multi-month sampling across all test months so broadcasted
+        # national Spatial Mean channels retain their inter-monthly variance
         target_pool = max(num_samples * 2, 400)
-        for x_d_b, x_s_b, _, _ in loader.get_batches():
-            xd_chunks.append(x_d_b)
-            xs_chunks.append(x_s_b)
-            collected += x_d_b.shape[0]
-            if collected >= target_pool:
-                break
+        per_month_cap = max(12, int(np.ceil(target_pool / max(1, len(test_folders)))))
+        rng = np.random.default_rng(42)
+
+        xd_chunks, xs_chunks = [], []
+        for folder in test_folders:
+            data = loader._extract_pairs(folder)
+            n_avail = data.historical.shape[0]
+            if n_avail == 0:
+                continue
+            take = min(per_month_cap, n_avail)
+            idx = rng.choice(n_avail, size=take, replace=False)
+            xd_chunks.append(torch.from_numpy(data.historical[idx]).float())
+            xs_chunks.append(torch.from_numpy(data.static[idx]).float())
 
         xd_all = torch.cat(xd_chunks, dim=0)
         xs_all = torch.cat(xs_chunks, dim=0)
 
-        rng = np.random.default_rng(42)
         perm = rng.choice(
             xd_all.shape[0], size=min(target_pool, xd_all.shape[0]), replace=False
         )
