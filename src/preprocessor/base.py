@@ -256,7 +256,7 @@ class BasePreProcessor:
 
                 print(f"- Regridding variable: {var}")
 
-                output_dict[var] = regridder(ds[var])
+                output_dict[var] = regridder(ds[var], skipna=True)
 
                 output_dict[var].attrs = ds[var].attrs.copy()
                 output_dict[var].attrs["regrid_method"] = method
