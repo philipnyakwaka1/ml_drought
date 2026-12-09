@@ -12,23 +12,24 @@ from src.preprocessor import (
     MODISNDVIPreprocessor,
     SRTMPreprocessor,
     MODISLSTPreprocessor,
+    MODISPETPreprocessor,
     SoilGridsPreprocessor,
     BasePreProcessor,
 )
 
-
-TASKS = ("preprocess", "engineer", "ealstm", "analysis")
 DATASETS = (
     "chirps",
     "modis_ndvi",
     "modis_lst",
+    "modis_pet",
     "srtm",
     "era5_land",
     "era5_land_slt",
     "soilgrids",
 )
-REGRID_REQUIRED_DATASETS = {"modis_ndvi", "modis_lst"}
+REGRID_REQUIRED_DATASETS = {"modis_ndvi", "modis_lst", "modis_pet"}
 
+TASKS = ("preprocess", "engineer", "ealstm", "analysis")
 
 def _available_cpus() -> int:
     """Return available CPU worker count across Linux/Colab and local OSes."""
@@ -125,6 +126,16 @@ def preprocess(
         ),
         "modis_lst": (
             lambda: MODISLSTPreprocessor(data_folder=data_folder),
+            lambda p: p.preprocess(
+                subset_str=subset_str,
+                regrid=regrid,
+                regrid_method="bilinear" if regrid else None,
+                n_processes=1,
+                cleanup=False,
+            ),
+        ),
+        "modis_pet": (
+            lambda: MODISPETPreprocessor(data_folder=data_folder),
             lambda p: p.preprocess(
                 subset_str=subset_str,
                 regrid=regrid,
