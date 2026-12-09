@@ -2,10 +2,10 @@
 src/analysis/evaluation_vci.py
 
 Modular holdout evaluation for EA-LSTM, Vanilla LSTM, and BiLSTM across both
-VCI targets (VCI1M & VCI3M regression + 5-tier NDMA drought classification) and
-continuous NDVI targets, supporting decoupled `feature_experiment` paths,
-Niño 3.4 & DMI teleconnection inputs, polygon county aggregation, guarded static
-embedding clustering, and cuDNN-safe dynamic SHAP attribution.
+VCI targets (VCI1M & VCI3M regression + 5-tier NDMA drought classification with
+per-class Precision/Recall/F1) and continuous NDVI targets, supporting decoupled
+`feature_experiment` paths, Niño 3.4 & DMI teleconnection inputs, polygon county
+aggregation, guarded static embedding clustering, and cuDNN-safe SHAP attribution.
 """
 
 from contextlib import nullcontext
@@ -25,6 +25,7 @@ from sklearn.metrics import (
     confusion_matrix,
     mean_absolute_error,
     mean_squared_error,
+    precision_recall_fscore_support,
     r2_score,
 )
 import torch
@@ -175,8 +176,6 @@ class ModelEvaluator:
             else list(KENYA_COUNTY_SPLIT["test"])
         )
 
-        # Save outputs under the model's `experiment` folder so baseline and
-        # teleconnection runs never overwrite each other's analysis artifacts.
         self.analysis_dir = (
             self.data_path / "models" / self.experiment / self.model_type / "analysis"
         )
@@ -328,6 +327,28 @@ class ModelEvaluator:
 
         return names[:dynamic_dim], np.array(is_month[:dynamic_dim], dtype=bool)
 
+    def _evaluate_drought_classes(
+        self, obs_cls: np.ndarray, pred_cls: np.ndarray
+    ) -> pd.DataFrame:
+        prec, rec, f1, supp = precision_recall_fscore_support(
+            obs_cls, pred_cls, labels=[0, 1, 2, 3, 4], zero_division=0
+        )
+        total = max(1, len(obs_cls))
+        class_df = pd.DataFrame({
+            "NDMA_Class": NDMA_LABELS,
+            "Precision%": np.round(prec * 100.0, 1),
+            "Recall%": np.round(rec * 100.0, 1),
+            "F1_Score%": np.round(f1 * 100.0, 1),
+            "Pixel_Months": supp.astype(int),
+            "Obs_Share%": np.round(supp / total * 100.0, 1),
+        })
+        class_df.to_csv(self.analysis_dir / "ndma_class_metrics.csv", index=False)
+
+        print(f"\n=== [{self.model_type.upper()} - {self.vci_short_name}] Per-Class NDMA Drought Performance ===")
+        print(class_df.to_string(index=False))
+        print()
+        return class_df
+
     def evaluate_test_set(
         self, model: nn.Module, split: str = "test"
     ) -> Dict[str, object]:
@@ -421,6 +442,7 @@ class ModelEvaluator:
 
         exact_acc: Optional[float] = None
         within_one_acc: Optional[float] = None
+        class_metrics_df = pd.DataFrame()
 
         if self.is_vci_target:
             obs_cls = classify_ndma_vci(obs_vec)
@@ -433,6 +455,7 @@ class ModelEvaluator:
                 f"RMSE: {rmse:.3f} | MAE: {mae:.3f} | R2: {r2:.3f} | r: {r:.3f} | "
                 f"Class Acc: {exact_acc:.1f}% (Within +/-1 Class: {within_one_acc:.1f}%)"
             )
+            class_metrics_df = self._evaluate_drought_classes(obs_cls, pred_cls)
             self._plot_confusion_matrix(obs_cls, pred_cls, exact_acc, within_one_acc)
         else:
             print(
@@ -486,6 +509,7 @@ class ModelEvaluator:
             "r": r,
             "class_acc": exact_acc,
             "within_one_acc": within_one_acc,
+            "class_metrics": class_metrics_df,
             "county_r2": county_r2,
             "county_rmse": county_rmse,
             "county_metrics": county_metrics_df,
