@@ -22,19 +22,18 @@ class MODISPETPreprocessor(BasePreProcessor):
         Spatial resolution: 500 m (native MOD16A2GF)
         Temporal resolution: Monthly total PET (mm/month)
 
-    MODIS MOD16A2GF scaling & physical bounds:
-        Valid raw DN range (if unscaled): 0 to 32700 (fill codes 32761..32767 masked)
+    MODIS MOD16A2GF official valid range & scaling:
+        Valid raw DN range (if unscaled): -32767 to 32700 (fill codes 32761..32767 excluded)
         Scale factor (if unscaled): 0.1
-        Kenya monthly terrestrial PET physical bounds: 0.0 to 600.0 mm/month
+        Pre-scaled GEE exports: Retained as-is (both negative and positive values preserved)
     """
 
     dataset = "modis_pet"
     static = False
 
     SCALE_FACTOR = 0.1
+    DN_MIN = -32767.0
     DN_MAX = 32700.0
-    PET_MIN = 0.0
-    PET_MAX = 600.0
 
     OUTPUT_VARS = ("potential_evaporation",)
 
@@ -57,7 +56,8 @@ class MODISPETPreprocessor(BasePreProcessor):
     ) -> xr.Dataset:
         """
         Standardize an individual monthly MODIS PET dataset into a named
-        `potential_evaporation` variable on (time, lat, lon).
+        `potential_evaporation` variable on (time, lat, lon), preserving
+        both negative and positive values as exported.
         """
         ds = BasePreProcessor.standardize_coordinates(ds)
 
@@ -89,14 +89,12 @@ class MODISPETPreprocessor(BasePreProcessor):
                 f"MODIS PET variable must have (lat, lon) dims. Found: {da.dims}"
             )
 
-        # Guard against unscaled MOD16A2GF DN values (0..32700; >32700 = non-vegetated/fill)
+        # Apply official MOD16A2GF valid DN mask (-32767..32700) & scale factor ONLY if raw unscaled DNs are detected
         valid_vals = da.values[np.isfinite(da.values)]
-        if valid_vals.size > 0 and np.nanmax(valid_vals) > 2000.0:
-            da = da.where((da >= 0.0) & (da <= cls.DN_MAX))
+        if valid_vals.size > 0 and np.nanmax(np.abs(valid_vals)) > 3500.0:
+            da = da.where((da >= cls.DN_MIN) & (da <= cls.DN_MAX))
             da = da * cls.SCALE_FACTOR
 
-        # Physical sanity mask for monthly PET in terrestrial Kenya (0 to 600 mm/month)
-        da = da.where((da >= cls.PET_MIN) & (da <= cls.PET_MAX))
         da = da.astype("float32").expand_dims(time=[timestamp])
         da.attrs = {
             "long_name": "MODIS Potential Evapotranspiration",
