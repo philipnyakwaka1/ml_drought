@@ -2,16 +2,18 @@
 src/engineer/engineer.py
 
 Data engineering module updated for GEE preprocessed data, Lees et al. (2022),
-and leakage-free spatiotemporal county splitting.
+leakage-free spatiotemporal county splitting, strict mutual exclusion of competing
+vegetation indices, and flexible predictor inclusion/exclusion for ablation studies.
 """
 
 import calendar
-import pickle
-import re
 from collections import defaultdict
 from datetime import date, datetime
+import fnmatch
 from pathlib import Path
-from typing import DefaultDict, Dict, List, Optional, Tuple, Union
+import pickle
+import re
+from typing import DefaultDict, Dict, List, Optional, Sequence, Tuple, Union
 
 import geopandas as gpd
 import numpy as np
@@ -54,6 +56,8 @@ KENYA_COUNTY_SPLIT: Dict[str, List[str]] = {
     ],
 }
 
+VEGETATION_INDEX_VARS = ("modis_VCI3M", "modis_VCI", "ndvi")
+
 
 def _normalize_county_name(name: str) -> str:
     """Normalize county names across GPKG spelling/punctuation variants."""
@@ -62,6 +66,40 @@ def _normalize_county_name(name: str) -> str:
     s = re.sub(r"[-_/]+", " ", s)
     s = re.sub(r"\s+", " ", s)
     return s
+
+
+def _filter_var_list(
+    available: List[str],
+    include: Optional[Sequence[str]] = None,
+    exclude: Optional[Sequence[str]] = None,
+    protected: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Filter variable names with exact, case-insensitive, or wildcard patterns."""
+    protected_set = set(protected or [])
+
+    def _match(patterns: Sequence[str]) -> List[str]:
+        hits: List[str] = []
+        for pat in patterns:
+            p = str(pat).strip()
+            p_low = p.lower()
+            for v in available:
+                if (
+                    v == p
+                    or v.lower() == p_low
+                    or fnmatch.fnmatch(v.lower(), p_low)
+                ):
+                    if v not in hits:
+                        hits.append(v)
+        return hits
+
+    selected = _match(include) if include is not None else list(available)
+    if exclude is not None:
+        drop_set = set(_match(exclude)) - protected_set
+        selected = [v for v in selected if v not in drop_set]
+    for p_var in protected_set:
+        if p_var in available and p_var not in selected:
+            selected.insert(0, p_var)
+    return selected
 
 
 class EALSTMDataEngineer:
@@ -127,7 +165,6 @@ class EALSTMDataEngineer:
                 )
             norm_splits[split_name] = norm_names
 
-        # Enforce zero county overlap across train, val, and test
         assert norm_splits["train"].isdisjoint(norm_splits["val"]), (
             "County overlap between 'train' and 'val'!"
         )
@@ -163,7 +200,6 @@ class EALSTMDataEngineer:
                 dims=("lat", "lon"),
             )
 
-        # Guarantee zero pixel overlap across split masks
         assert not bool((masks["train"] & masks["val"]).any()), "Pixel overlap: train & val!"
         assert not bool((masks["train"] & masks["test"]).any()), "Pixel overlap: train & test!"
         assert not bool((masks["val"] & masks["test"]).any()), "Pixel overlap: val & test!"
@@ -182,6 +218,10 @@ class EALSTMDataEngineer:
         counties_path: Optional[Union[str, Path]] = None,
         county_split: Optional[Dict[str, List[str]]] = None,
         county_col: str = "adm1_name",
+        include_dynamic_vars: Optional[Sequence[str]] = None,
+        exclude_dynamic_vars: Optional[Sequence[str]] = None,
+        include_static_vars: Optional[Sequence[str]] = None,
+        exclude_static_vars: Optional[Sequence[str]] = None,
     ) -> None:
         if isinstance(test_years, int):
             test_years = [test_years]
@@ -198,6 +238,8 @@ class EALSTMDataEngineer:
             counties_path=counties_path,
             county_split=county_split,
             county_col=county_col,
+            include_dynamic_vars=include_dynamic_vars,
+            exclude_dynamic_vars=exclude_dynamic_vars,
         )
 
         if self.process_static:
@@ -205,22 +247,53 @@ class EALSTMDataEngineer:
             self._process_static(
                 test_years=test_years,
                 val_years=val_years,
+                target_variable=target_variable,
                 global_means=global_means,
                 pixel_means=pixel_means,
                 train_spatial_mask=(
                     split_masks["train"] if split_masks is not None else None
                 ),
+                include_dynamic_vars=include_dynamic_vars,
+                exclude_dynamic_vars=exclude_dynamic_vars,
+                include_static_vars=include_static_vars,
+                exclude_static_vars=exclude_static_vars,
             )
 
     def _get_preprocessed_files(self, static: bool = False) -> List[Path]:
         interim = self.interim_folder / "static" if static else self.interim_folder
+        if not interim.exists():
+            return []
         nc_files: List[Path] = []
         for folder in sorted(interim.iterdir()):
             if folder.is_dir() and folder.name.endswith("_preprocessed"):
                 nc_files.extend(sorted(list(folder.glob("*.nc"))))
         return nc_files
 
-    def _make_dataset(self, static: bool = False) -> xr.Dataset:
+    def _drop_competing_vegetation_indices(
+        self, ds: xr.Dataset, target_variable: Optional[str] = None
+    ) -> xr.Dataset:
+        """
+        Enforce strict mutual exclusion among vegetation indices (modis_VCI3M,
+        modis_VCI, ndvi) based on `target_variable` or experiment name suffix.
+        """
+        t_low = (target_variable or "").lower().strip()
+        n_low = self.name.lower().strip()
+
+        if t_low == "modis_vci3m" or (not t_low and n_low.endswith("vci3m")):
+            ds = ds.drop_vars(["modis_VCI", "ndvi"], errors="ignore")
+        elif t_low == "modis_vci" or (not t_low and n_low.endswith("vci")):
+            ds = ds.drop_vars(["modis_VCI3M", "ndvi"], errors="ignore")
+        elif t_low == "ndvi" or (not t_low and n_low.endswith("ndvi")):
+            ds = ds.drop_vars(["modis_VCI3M", "modis_VCI"], errors="ignore")
+        return ds
+
+    def _make_dataset(
+        self,
+        static: bool = False,
+        target_variable: Optional[str] = None,
+        include_vars: Optional[Sequence[str]] = None,
+        exclude_vars: Optional[Sequence[str]] = None,
+    ) -> xr.Dataset:
         files = sorted(self._get_preprocessed_files(static=static))
         if not files:
             raise FileNotFoundError(
@@ -233,33 +306,51 @@ class EALSTMDataEngineer:
             if "spatial_ref" in ds.data_vars or "spatial_ref" in ds.coords:
                 ds = ds.drop_vars("spatial_ref", errors="ignore")
 
-            if "lst_night" in ds.data_vars or "lst_night" in ds.coords:
-                ds = ds.drop_vars("lst_night", errors="ignore")
-            if self.name.lower().endswith("vci3m"):
-                ds = ds.drop_vars(["modis_VCI", "ndvi"], errors="ignore")
-            elif self.name.lower().endswith("vci"):
-                ds = ds.drop_vars(["modis_VCI3M", "ndvi"], errors="ignore")
-            elif self.name.lower().endswith("ndvi"):
-                ds = ds.drop_vars(["modis_VCI3M", "modis_VCI"], errors="ignore")
+            if not static:
+                if "lst_night" in ds.data_vars or "lst_night" in ds.coords:
+                    ds = ds.drop_vars("lst_night", errors="ignore")
+                ds = self._drop_competing_vegetation_indices(
+                    ds, target_variable=target_variable
+                )
 
             datasets.append(ds)
 
         base_ds = datasets[0]
         for ds in datasets[1:]:
             base_ds = base_ds.merge(ds, join="inner")
+
+        avail = list(base_ds.data_vars)
+        protected = [target_variable] if (not static and target_variable) else None
+        keep = _filter_var_list(
+            avail,
+            include=include_vars,
+            exclude=exclude_vars,
+            protected=protected,
+        )
+        drop_list = [v for v in avail if v not in keep]
+        if drop_list:
+            base_ds = base_ds.drop_vars(drop_list, errors="ignore")
+
         return base_ds
 
     def calculate_static_means_ds(
         self,
         test_years: List[int],
         val_years: List[int],
+        target_variable: Optional[str] = None,
         global_means_bool: bool = False,
         pixel_means_bool: bool = True,
         train_spatial_mask: Optional[xr.DataArray] = None,
+        include_dynamic_vars: Optional[Sequence[str]] = None,
+        exclude_dynamic_vars: Optional[Sequence[str]] = None,
     ) -> xr.Dataset:
-        dynamic_ds = self._make_dataset(static=False)
+        dynamic_ds = self._make_dataset(
+            static=False,
+            target_variable=target_variable,
+            include_vars=include_dynamic_vars,
+            exclude_vars=exclude_dynamic_vars,
+        )
 
-        # Exclude validation and test years from climatological normal calculations
         holdout_years = test_years + val_years
         min_year = int(dynamic_ds["time.year"].min())
         max_train_year = min(holdout_years) - 1
@@ -270,8 +361,6 @@ class EALSTMDataEngineer:
 
         static_mean_vars = {}
         if pixel_means_bool:
-            # Compute 2002-2019 pixel climatologies across ALL pixels (unmasked spatially)
-            # so test-county pixels retain their own historical climate normals at inference.
             pixel_means = train_slice.mean(dim="time", skipna=True)
             for var in pixel_means.data_vars:
                 static_mean_vars[f"{var}_pixel_mean"] = pixel_means[var]
@@ -292,9 +381,14 @@ class EALSTMDataEngineer:
         self,
         test_years: List[int],
         val_years: List[int],
+        target_variable: Optional[str] = None,
         global_means: bool = False,
         pixel_means: bool = True,
         train_spatial_mask: Optional[xr.DataArray] = None,
+        include_dynamic_vars: Optional[Sequence[str]] = None,
+        exclude_dynamic_vars: Optional[Sequence[str]] = None,
+        include_static_vars: Optional[Sequence[str]] = None,
+        exclude_static_vars: Optional[Sequence[str]] = None,
     ) -> None:
         output_file = self.static_output_folder / "data.nc"
 
@@ -306,18 +400,36 @@ class EALSTMDataEngineer:
         static_means = self.calculate_static_means_ds(
             test_years=test_years,
             val_years=val_years,
+            target_variable=target_variable,
             global_means_bool=global_means,
             pixel_means_bool=pixel_means,
             train_spatial_mask=train_spatial_mask,
+            include_dynamic_vars=include_dynamic_vars,
+            exclude_dynamic_vars=exclude_dynamic_vars,
         )
 
-        if len(static_ds.data_vars) > 0:
+        if len(static_ds.data_vars) > 0 and len(static_means.data_vars) > 0:
             static_ds = xr.merge([static_ds, static_means], join="exact")
-        else:
+        elif len(static_means.data_vars) > 0:
             static_ds = static_means
 
-        # Compute scalar normalization statistics strictly on training counties
-        # while saving unmasked static_ds so val/test pixels retain their local features.
+        if len(static_ds.data_vars) > 0:
+            avail_static = list(static_ds.data_vars)
+            keep_static = _filter_var_list(
+                avail_static,
+                include=include_static_vars,
+                exclude=exclude_static_vars,
+            )
+            drop_static = [v for v in avail_static if v not in keep_static]
+            if drop_static:
+                static_ds = static_ds.drop_vars(drop_static, errors="ignore")
+
+        if len(static_ds.data_vars) == 0:
+            print(
+                "[Info] No static variables selected or available; skipping static/data.nc creation."
+            )
+            return
+
         norm_source = (
             static_ds.where(train_spatial_mask)
             if train_spatial_mask is not None
@@ -336,6 +448,7 @@ class EALSTMDataEngineer:
             normalization_dict[var]["mean"] = mean_val
             normalization_dict[var]["std"] = std_val
 
+        print(f"Saved static features ({list(static_ds.data_vars)}) -> {output_file}")
         static_ds.to_netcdf(output_file)
         with (self.static_output_folder / "normalizing_dict.pkl").open("wb") as f:
             pickle.dump(normalization_dict, f)
@@ -350,11 +463,19 @@ class EALSTMDataEngineer:
         counties_path: Optional[Union[str, Path]] = None,
         county_split: Optional[Dict[str, List[str]]] = None,
         county_col: str = "adm1_name",
+        include_dynamic_vars: Optional[Sequence[str]] = None,
+        exclude_dynamic_vars: Optional[Sequence[str]] = None,
     ) -> Optional[Dict[str, xr.DataArray]]:
-        data = self._make_dataset(static=False)
+        data = self._make_dataset(
+            static=False,
+            target_variable=target_variable,
+            include_vars=include_dynamic_vars,
+            exclude_vars=exclude_dynamic_vars,
+        )
         assert target_variable in data.data_vars, (
             f"Target variable {target_variable} not found. Available: {list(data.data_vars)}"
         )
+        print(f"Engineered dynamic variables: {list(data.data_vars)}")
 
         split_masks: Optional[Dict[str, xr.DataArray]] = None
         if county_split is not None:
@@ -383,7 +504,6 @@ class EALSTMDataEngineer:
             split_masks=split_masks,
         )
 
-        # Dynamic normalization strictly over training years AND training counties
         norm_train_ds = (
             train_ds.where(split_masks["train"])
             if split_masks is not None
@@ -406,7 +526,6 @@ class EALSTMDataEngineer:
         with (self.output_folder / "normalizing_dict.pkl").open("wb") as f:
             pickle.dump(normalization_dict, f)
 
-        # Stratify training pairs (masked to training counties if split_masks is set)
         self._stratify_training_data(
             train_ds=train_ds,
             target_variable=target_variable,
@@ -548,370 +667,3 @@ class EALSTMDataEngineer:
         save_folder.mkdir(parents=True, exist_ok=True)
         for name, ds in ds_dict.items():
             ds.to_netcdf(save_folder / f"{name}.nc")
-
-
-# """
-# src/engineer/engineer.py
-
-# Data engineering module updated for GEE preprocessed data and Lees et al. (2022).
-# """
-
-# import calendar
-# import pickle
-# from collections import defaultdict
-# from datetime import date, datetime
-# from pathlib import Path
-# from typing import DefaultDict, Dict, List, Optional, Tuple, Union
-# from .utils import minus_months
-
-# import numpy as np
-# import xarray as xr
-
-
-# class EALSTMDataEngineer:
-#     name = "one_month_forecast_VCI3M"
-
-#     def __init__(
-#         self,
-#         data_folder: Union[str, Path] = Path("data"),
-#         process_static: bool = True,
-#         name: Optional[str] = None,
-#     ) -> None:
-#         self.data_folder = Path(data_folder)
-#         self.process_static = process_static
-#         self.name = name if name is not None else self.name
-
-#         self.interim_folder = self.data_folder / "interim"
-#         assert self.interim_folder.exists(), (
-#             f"{self.interim_folder} does not exist. Run preprocessors first."
-#         )
-
-#         self.output_folder = self.data_folder / "features" / self.name
-#         self.output_folder.mkdir(parents=True, exist_ok=True)
-
-#         if self.process_static:
-#             self.static_output_folder = self.data_folder / "features" / "static"
-#             self.static_output_folder.mkdir(parents=True, exist_ok=True)
-
-#     def engineer(
-#         self,
-#         test_years: Union[int, List[int]] = [2023, 2024, 2025],
-#         val_years: Union[int, List[int]] = [2020, 2021, 2022],
-#         target_variable: str = "modis_VCI3M",
-#         pred_months: int = 3,
-#         expected_length: Optional[int] = 3,
-#         global_means: bool = False,
-#         pixel_means: bool = True,
-#     ) -> None:
-#         if isinstance(test_years, int):
-#             test_years = [test_years]
-#         if isinstance(val_years, int):
-#             val_years = [val_years]
-
-#         print(f"--- Engineering Dynamic Data (Target: {target_variable}) ---")
-#         self._process_dynamic(
-#             test_years=test_years,
-#             val_years=val_years,
-#             target_variable=target_variable,
-#             pred_months=pred_months,
-#             expected_length=expected_length,
-#         )
-
-#         if self.process_static:
-#             print("--- Engineering Static & Climatology Signatures ---")
-#             self._process_static(
-#                 test_years=test_years,
-#                 val_years=val_years,
-#                 global_means=global_means,
-#                 pixel_means=pixel_means,
-#             )
-
-#     def _get_preprocessed_files(self, static: bool = False) -> List[Path]:
-#         interim = self.interim_folder / "static" if static else self.interim_folder
-#         nc_files: List[Path] = []
-#         for folder in sorted(interim.iterdir()):
-#             if folder.is_dir() and folder.name.endswith("_preprocessed"):
-#                 nc_files.extend(sorted(list(folder.glob("*.nc"))))
-#         return nc_files
-
-#     def _make_dataset(self, static: bool = False) -> xr.Dataset:
-#         files = sorted(self._get_preprocessed_files(static=static))
-#         if not files:
-#             raise FileNotFoundError(
-#                 f"No NetCDF files found in interim (static={static})"
-#             )
-
-#         datasets = []
-#         for f in files:
-#             ds = xr.open_dataset(f)
-#             # Drop spatial_ref CRS variable present in GEE exports
-#             if "spatial_ref" in ds.data_vars or "spatial_ref" in ds.coords:
-#                 ds = ds.drop_vars("spatial_ref", errors="ignore")
-
-#             """drop 'ndvi, 'modis_VCI', or 'modis_VCI3M' dependent on the experiment,
-#             if present, to avoid duplication"""
-
-#             if self.name.lower().endswith("vci3m"):
-#                 if "modis_VCI" in ds.data_vars or "modis_VCI" in ds.coords:
-#                     ds = ds.drop_vars("modis_VCI", errors="ignore")
-#                 if "ndvi" in ds.data_vars or "ndvi" in ds.coords:
-#                     ds = ds.drop_vars("ndvi", errors="ignore")
-
-#             if self.name.lower().endswith("vci"):
-#                 if "modis_VCI3M" in ds.data_vars or "modis_VCI3M" in ds.coords:
-#                     ds = ds.drop_vars("modis_VCI3M", errors="ignore")
-#                 if "ndvi" in ds.data_vars or "ndvi" in ds.coords:
-#                     ds = ds.drop_vars("ndvi", errors="ignore")
-
-#             if self.name.lower().endswith("ndvi"):
-#                 if "modis_VCI3M" in ds.data_vars or "modis_VCI3M" in ds.coords:
-#                     ds = ds.drop_vars("modis_VCI3M", errors="ignore")
-#                 if "modis_VCI" in ds.data_vars or "modis_VCI" in ds.coords:
-#                     ds = ds.drop_vars("modis_VCI", errors="ignore")
-
-#             datasets.append(ds)
-
-#         base_ds = datasets[0]
-#         for ds in datasets[1:]:
-#             base_ds = base_ds.merge(ds, join="inner")
-#         return base_ds
-
-#     def calculate_static_means_ds(
-#         self,
-#         test_years: List[int],
-#         val_years: List[int],
-#         global_means_bool: bool = False,
-#         pixel_means_bool: bool = True,
-#     ) -> xr.Dataset:
-#         dynamic_ds = self._make_dataset(static=False)
-
-#         # Exclude both validation and test years from climatological normal calculations
-#         holdout_years = test_years + val_years
-#         min_year = int(dynamic_ds["time.year"].min())
-#         max_train_year = min(holdout_years) - 1
-
-#         train_slice = dynamic_ds.sel(
-#             time=slice(f"{min_year}-01-01", f"{max_train_year}-12-31")
-#         )
-
-#         static_mean_vars = {}
-#         if pixel_means_bool:
-#             pixel_means = train_slice.mean(dim="time", skipna=True)
-#             for var in pixel_means.data_vars:
-#                 static_mean_vars[f"{var}_pixel_mean"] = pixel_means[var]
-
-#         if global_means_bool:
-#             global_means = train_slice.mean(dim=["lat", "lon", "time"], skipna=True)
-#             for var in global_means.data_vars:
-#                 static_mean_vars[f"{var}_global_mean"] = global_means[var]
-
-#         return xr.Dataset(static_mean_vars)
-
-#     def _process_static(
-#         self,
-#         test_years: List[int],
-#         val_years: List[int],
-#         global_means: bool = False,
-#         pixel_means: bool = True,
-#     ) -> None:
-#         output_file = self.static_output_folder / "data.nc"
-
-#         try:
-#             static_ds = self._make_dataset(static=True)
-#         except (FileNotFoundError, ValueError):
-#             static_ds = xr.Dataset()
-
-#         static_means = self.calculate_static_means_ds(
-#             test_years=test_years,
-#             val_years=val_years,
-#             global_means_bool=global_means,
-#             pixel_means_bool=pixel_means,
-#         )
-
-#         if len(static_ds.data_vars) > 0:
-#             static_ds = xr.merge([static_ds, static_means],join="exact")
-#         else:
-#             static_ds = static_means
-
-#         normalization_dict: DefaultDict[str, Dict[str, float]] = defaultdict(dict)
-#         for var in static_ds.data_vars:
-#             if "one_hot" in var or var == "soil_type":
-#                 mean_val, std_val = 0.0, 1.0
-#             else:
-#                 mean_val = float(static_ds[var].mean(skipna=True).values)
-#                 std_val = float(static_ds[var].std(skipna=True).values)
-#                 if std_val == 0.0 or np.isnan(std_val):
-#                     std_val = 1.0
-#             normalization_dict[var]["mean"] = mean_val
-#             normalization_dict[var]["std"] = std_val
-
-#         static_ds.to_netcdf(output_file)
-#         with (self.static_output_folder / "normalizing_dict.pkl").open("wb") as f:
-#             pickle.dump(normalization_dict, f)
-
-#     def _process_dynamic(
-#         self,
-#         test_years: List[int],
-#         val_years: List[int],
-#         target_variable: str,
-#         pred_months: int,
-#         expected_length: Optional[int],
-#     ) -> None:
-#         data = self._make_dataset(static=False)
-#         assert target_variable in data.data_vars, (
-#             f"Target variable {target_variable} not found. Available: {list(data.data_vars)}"
-#         )
-
-#         train_ds = self._train_test_split(
-#             ds=data,
-#             test_years=test_years,
-#             val_years=val_years,
-#             target_variable=target_variable,
-#             pred_months=pred_months,
-#             expected_length=expected_length,
-#         )
-
-#         # Dynamic normalization strictly over training periods
-#         normalization_dict: DefaultDict[str, Dict[str, float]] = defaultdict(dict)
-#         for var in train_ds.data_vars:
-#             mean_val = float(
-#                 train_ds[var].mean(dim=["lat", "lon", "time"], skipna=True).values
-#             )
-#             std_val = float(
-#                 train_ds[var].std(dim=["lat", "lon", "time"], skipna=True).values
-#             )
-#             if std_val == 0.0 or np.isnan(std_val):
-#                 std_val = 1.0
-#             normalization_dict[var]["mean"] = mean_val
-#             normalization_dict[var]["std"] = std_val
-
-#         with (self.output_folder / "normalizing_dict.pkl").open("wb") as f:
-#             pickle.dump(normalization_dict, f)
-
-#         # Stratify training pairs
-#         self._stratify_training_data(
-#             train_ds=train_ds,
-#             target_variable=target_variable,
-#             pred_months=pred_months,
-#             expected_length=expected_length,
-#         )
-
-#     def _train_test_split(
-#         self,
-#         ds: xr.Dataset,
-#         test_years: List[int],
-#         val_years: List[int],
-#         target_variable: str,
-#         pred_months: int,
-#         expected_length: Optional[int],
-#     ) -> xr.Dataset:
-#         earliest_holdout_year = min(test_years + val_years)
-
-#         # Training dataset cutoff strictly before holdout years
-#         train_cutoff = np.datetime64(f"{earliest_holdout_year}-01-01")
-#         train_mask = ds.time.values < train_cutoff
-#         train_ds = ds.isel(time=train_mask)
-
-#         # Generate holdout datasets (Validation and Testing)
-#         split_plan = [("val", sorted(val_years)), ("test", sorted(test_years))]
-#         for split_name, years in split_plan:
-#             for yr in years:
-#                 for mo in range(1, 13):
-#                     xy, _ = self._stratify_xy(
-#                         ds=ds,
-#                         year=yr,
-#                         target_month=mo,
-#                         target_variable=target_variable,
-#                         pred_months=pred_months,
-#                         expected_length=expected_length,
-#                     )
-#                     if xy is not None:
-#                         self._save(xy, year=yr, month=mo, dataset_type=split_name)
-
-#         return train_ds
-
-#     def _stratify_training_data(
-#         self,
-#         train_ds: xr.Dataset,
-#         target_variable: str,
-#         pred_months: int,
-#         expected_length: Optional[int],
-#     ) -> None:
-#         min_date = datetime.strptime(
-#             str(train_ds.time.values.min())[:10], "%Y-%m-%d"
-#         ).date()
-#         max_date = datetime.strptime(
-#             str(train_ds.time.values.max())[:10], "%Y-%m-%d"
-#         ).date()
-
-#         cur_year, cur_month = max_date.year, max_date.month
-#         cur_min_date = max_date
-
-#         while cur_min_date >= min_date:
-#             arrays, cur_min_date = self._stratify_xy(
-#                 ds=train_ds,
-#                 year=cur_year,
-#                 target_month=cur_month,
-#                 target_variable=target_variable,
-#                 pred_months=pred_months,
-#                 expected_length=expected_length,
-#             )
-#             if arrays is not None:
-#                 self._save(
-#                     arrays,
-#                     year=cur_year,
-#                     month=cur_month,
-#                     dataset_type="train",
-#                 )
-#             cur_year, cur_month = cur_min_date.year, cur_min_date.month
-
-#     @staticmethod
-#     def _stratify_xy(
-#         ds: xr.Dataset,
-#         year: int,
-#         target_month: int,
-#         target_variable: str,
-#         pred_months: int = 3,
-#         expected_length: Optional[int] = 3,
-#     ) -> Tuple[Optional[Dict[str, xr.Dataset]], date]:
-#         """
-#         Extracts antecedent sequence [t-pred_months, t-1] for target month t.
-#         Uses diff_months = pred_months + 1 to correctly span 1st-of-month timestamps.
-#         """
-#         max_target_date = date(
-#             year, target_month, calendar.monthrange(year, target_month)[1]
-#         )
-#         _, _, max_train_date = minus_months(year, target_month, diff_months=1)
-#         _, _, min_train_date = minus_months(
-#             year, target_month, diff_months=pred_months + 1
-#         )
-
-#         min_np = np.datetime64(str(min_train_date))
-#         max_train_np = np.datetime64(str(max_train_date))
-#         target_np = np.datetime64(str(max_target_date))
-
-#         x_cond = (ds.time.values > min_np) & (ds.time.values <= max_train_np)
-#         y_cond = (ds.time.values > max_train_np) & (ds.time.values <= target_np)
-
-#         if np.sum(y_cond) != 1:
-#             return None, max_train_date
-
-#         if expected_length is not None and np.sum(x_cond) != expected_length:
-#             return None, max_train_date
-
-#         x_ds = ds.isel(time=x_cond)
-#         y_ds = ds.isel(time=y_cond)[[target_variable]]
-
-#         return {"x": x_ds, "y": y_ds}, max_train_date
-
-#     def _save(
-#         self,
-#         ds_dict: Dict[str, xr.Dataset],
-#         year: int,
-#         month: int,
-#         dataset_type: str,
-#     ) -> None:
-#         save_folder = self.output_folder / dataset_type / f"{year}_{month}"
-#         save_folder.mkdir(parents=True, exist_ok=True)
-#         for name, ds in ds_dict.items():
-#             ds.to_netcdf(save_folder / f"{name}.nc")

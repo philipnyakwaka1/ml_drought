@@ -3,15 +3,16 @@ src/analysis/evaluation_vci.py
 
 Modular holdout evaluation for EA-LSTM, Vanilla LSTM, and BiLSTM across both
 VCI targets (VCI1M & VCI3M regression + 5-tier NDMA drought classification with
-per-class Precision/Recall/F1) and continuous NDVI targets, supporting decoupled
-`feature_experiment` paths, Niño 3.4 & DMI teleconnection inputs, polygon county
-aggregation, guarded static embedding clustering, and cuDNN-safe SHAP attribution.
+per-class Precision/Recall/F1) and continuous NDVI targets, supporting full
+predictor, static-feature, and teleconnection ablations (e.g., DMI-only,
+SRTM-only static, or no static features), polygon county aggregation, guarded
+static embedding clustering, and cuDNN-safe SHAP attribution.
 """
 
 from contextlib import nullcontext
 from pathlib import Path
 import pickle
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import geopandas as gpd
 import matplotlib.dates as mdates
@@ -38,29 +39,12 @@ except ImportError:
     shap = None
 
 from src.engineer.engineer import KENYA_COUNTY_SPLIT
-from src.models.dataloader import EALSTMDataLoader
-
-DYNAMIC_DISPLAY_NAMES: Dict[str, str] = {
-    "modis_VCI3M": "VCI3M",
-    "modis_VCI": "VCI1M",
-    "ndvi": "NDVI",
-    "chirps": "Precipitation",
-    "precipitation": "Precipitation",
-    "lst_day": "Daytime LST",
-    "lst_night": "Nighttime LST",
-    "total_evaporation": "Evaporation",
-    "e": "Evaporation",
-    "potential_evaporation": "Potential Evaporation",
-    "pev": "Potential Evaporation",
-    "volumetric_soil_water_layer_1": "Soil Moisture L1",
-    "swvl1": "Soil Moisture L1",
-    "volumetric_soil_water_layer_2": "Soil Moisture L2",
-    "swvl2": "Soil Moisture L2",
-    "volumetric_soil_water_layer_3": "Soil Moisture L3",
-    "swvl3": "Soil Moisture L3",
-    "volumetric_soil_water_layer_4": "Soil Moisture L4",
-    "swvl4": "Soil Moisture L4",
-}
+from src.models.dataloader import (
+    EALSTMDataLoader,
+    STATIC_VAR_ALIASES,
+    normalize_teleconnection_vars,
+    resolve_selected_variables,
+)
 
 COUNTY_AEZ_MAP: Dict[str, str] = {
     "Marsabit": "Arid",
@@ -139,19 +123,84 @@ class ModelEvaluator:
         experiment: str = "spatiotemporal_ealstm_VCI3M",
         feature_experiment: Optional[str] = None,
         model_type: str = "ealstm",
-        use_teleconnections: bool = False,
+        monthly_aggs: Optional[bool] = None,
+        include_dynamic_vars: Optional[Sequence[str]] = None,
+        exclude_dynamic_vars: Optional[Sequence[str]] = None,
+        use_static: Optional[bool] = None,
+        include_static_vars: Optional[Sequence[str]] = None,
+        exclude_static_vars: Optional[Sequence[str]] = None,
+        use_teleconnections: Optional[bool] = None,
+        teleconnection_vars: Optional[Sequence[str]] = None,
         nino_path: Optional[Union[str, Path]] = None,
         dmi_path: Optional[Union[str, Path]] = None,
-        teleconn_ref_period: Tuple[str, str] = ("2002-01", "2019-12"),
+        teleconnection_paths: Optional[Dict[str, Union[str, Path]]] = None,
+        teleconn_ref_period: Optional[Tuple[str, str]] = None,
+        model_config: Optional[Dict[str, Any]] = None,
     ):
         self.data_path = Path(data_path)
         self.experiment = experiment
-        self.feature_experiment = feature_experiment or experiment
         self.model_type = model_type.lower().strip()
-        self.use_teleconnections = use_teleconnections
+
+        cfg = dict(model_config or {})
+        self.feature_experiment = (
+            feature_experiment
+            or cfg.get("feature_experiment")
+            or experiment
+        )
+
+        self.monthly_aggs: bool = (
+            bool(monthly_aggs)
+            if monthly_aggs is not None
+            else bool(cfg.get("monthly_aggs", True))
+        )
+        self.include_dynamic_vars = (
+            list(include_dynamic_vars)
+            if include_dynamic_vars is not None
+            else cfg.get("include_dynamic_vars")
+        )
+        self.exclude_dynamic_vars = (
+            list(exclude_dynamic_vars)
+            if exclude_dynamic_vars is not None
+            else cfg.get("exclude_dynamic_vars")
+        )
+
+        self.use_static: bool = (
+            bool(use_static)
+            if use_static is not None
+            else bool(cfg.get("use_static", True))
+        )
+        self.include_static_vars = (
+            list(include_static_vars)
+            if include_static_vars is not None
+            else cfg.get("include_static_vars")
+        )
+        self.exclude_static_vars = (
+            list(exclude_static_vars)
+            if exclude_static_vars is not None
+            else cfg.get("exclude_static_vars")
+        )
+
+        resolved_tele_vars = (
+            teleconnection_vars
+            if teleconnection_vars is not None
+            else cfg.get("teleconnection_vars")
+        )
+        resolved_use_tele = (
+            use_teleconnections
+            if use_teleconnections is not None
+            else bool(cfg.get("use_teleconnections", False))
+        )
+        self.teleconnection_vars: List[str] = normalize_teleconnection_vars(
+            use_teleconnections=resolved_use_tele,
+            teleconnection_vars=resolved_tele_vars,
+        )
+        self.use_teleconnections: bool = len(self.teleconnection_vars) > 0
+
         self.nino_path = nino_path
         self.dmi_path = dmi_path
-        self.teleconn_ref_period = tuple(teleconn_ref_period)
+        self.teleconnection_paths = teleconnection_paths
+        ref_p = teleconn_ref_period or cfg.get("teleconn_ref_period") or ("2002-01", "2019-12")
+        self.teleconn_ref_period = tuple(ref_p)
 
         self.target_variable = target_variable
         self.is_vci_target = "vci" in self.target_variable.lower()
@@ -201,9 +250,18 @@ class ModelEvaluator:
             experiment=self.feature_experiment,
             batch_size=batch_size,
             shuffle=False,
+            monthly_aggs=self.monthly_aggs,
+            include_dynamic_vars=self.include_dynamic_vars,
+            exclude_dynamic_vars=self.exclude_dynamic_vars,
+            use_static=self.use_static,
+            include_static_vars=self.include_static_vars,
+            exclude_static_vars=self.exclude_static_vars,
+            dummy_static_ones=(self.model_type == "ealstm"),
             use_teleconnections=self.use_teleconnections,
+            teleconnection_vars=self.teleconnection_vars,
             nino_path=self.nino_path,
             dmi_path=self.dmi_path,
+            teleconnection_paths=self.teleconnection_paths,
             teleconn_ref_period=self.teleconn_ref_period,
             device=str(self.device),
         )
@@ -279,53 +337,6 @@ class ModelEvaluator:
             std = self.norm_dict[self.target_variable]["std"]
             return arr * std + mean
         return arr
-
-    def _resolve_dynamic_names(
-        self, sample_x_path: Path, dynamic_dim: int
-    ) -> Tuple[List[str], np.ndarray]:
-        with xr.open_dataset(sample_x_path) as x_ds:
-            raw_dyn_vars = [v for v in x_ds.data_vars if v != "spatial_ref"]
-
-        n_base = len(raw_dyn_vars)
-        n_month = 11
-        names: List[str] = []
-        is_month: List[bool] = []
-
-        if dynamic_dim == 2 * n_base + 2 + n_month:
-            for v in raw_dyn_vars:
-                label = DYNAMIC_DISPLAY_NAMES.get(v, v)
-                names.extend([label, f"Spatial Mean {label}"])
-                is_month.extend([False, False])
-            names.extend(["Niño 3.4", "DMI"])
-            is_month.extend([False, False])
-        elif dynamic_dim == 2 * n_base + n_month:
-            for v in raw_dyn_vars:
-                label = DYNAMIC_DISPLAY_NAMES.get(v, v)
-                names.extend([label, f"Spatial Mean {label}"])
-                is_month.extend([False, False])
-        elif dynamic_dim == n_base + 2 + n_month:
-            for v in raw_dyn_vars:
-                label = DYNAMIC_DISPLAY_NAMES.get(v, v)
-                names.append(label)
-                is_month.append(False)
-            names.extend(["Niño 3.4", "DMI"])
-            is_month.extend([False, False])
-        elif dynamic_dim == n_base + n_month:
-            for v in raw_dyn_vars:
-                label = DYNAMIC_DISPLAY_NAMES.get(v, v)
-                names.append(label)
-                is_month.append(False)
-        else:
-            cont_dim = max(0, dynamic_dim - n_month)
-            for i in range(cont_dim):
-                names.append(f"Dynamic Feature {i + 1}")
-                is_month.append(False)
-
-        for m in range(1, n_month + 1):
-            names.append(f"Month {m}")
-            is_month.append(True)
-
-        return names[:dynamic_dim], np.array(is_month[:dynamic_dim], dtype=bool)
 
     def _evaluate_drought_classes(
         self, obs_cls: np.ndarray, pred_cls: np.ndarray
@@ -466,12 +477,16 @@ class ModelEvaluator:
 
         self._plot_scatter(obs_vec, pred_vec, rmse, mae, r2)
 
-        if hasattr(model, "get_static_embeddings"):
-            self.cluster_static_embeddings(model, n_clusters=4)
+        if hasattr(model, "get_static_embeddings") and self.use_static and loader.active_static_vars:
+            self.cluster_static_embeddings(
+                model,
+                n_clusters=4,
+                active_static_vars=loader.active_static_vars,
+            )
         else:
             print(
                 f"[{self.model_type.upper()}] Skipping static input-gate clustering "
-                f"(architecture has no dedicated static gate)."
+                f"(no active static features or no static gate)."
             )
 
         county_df = pd.DataFrame(county_records)
@@ -503,6 +518,9 @@ class ModelEvaluator:
             "model_type": self.model_type,
             "experiment": self.experiment,
             "feature_experiment": self.feature_experiment,
+            "active_dynamic_vars": loader.active_dynamic_vars,
+            "active_static_vars": loader.active_static_vars,
+            "teleconnection_vars": loader.teleconnection_vars,
             "rmse": rmse,
             "mae": mae,
             "r2": r2,
@@ -623,22 +641,42 @@ class ModelEvaluator:
         return metrics_df
 
     def cluster_static_embeddings(
-        self, model: nn.Module, n_clusters: int = 4
-    ) -> np.ndarray:
+        self,
+        model: nn.Module,
+        n_clusters: int = 4,
+        active_static_vars: Optional[Sequence[str]] = None,
+    ) -> Optional[np.ndarray]:
         static_file = self.data_path / "features/static/data.nc"
+        if not static_file.exists():
+            return None
+
         static_norm_path = self.data_path / "features/static/normalizing_dict.pkl"
-        with static_norm_path.open("rb") as f:
-            static_norm = pickle.load(f)
+        static_norm = {}
+        if static_norm_path.exists():
+            with static_norm_path.open("rb") as f:
+                static_norm = pickle.load(f)
 
         with xr.open_dataset(static_file) as s_ds:
             lats = s_ds.lat.values
             lons = s_ds.lon.values
             n_lat, n_lon = len(lats), len(lons)
 
+            avail = [v for v in s_ds.data_vars if v != "spatial_ref"]
+            if active_static_vars is not None:
+                vars_to_use = list(active_static_vars)
+            else:
+                vars_to_use = resolve_selected_variables(
+                    available=avail,
+                    include=self.include_static_vars,
+                    exclude=self.exclude_static_vars,
+                    aliases=STATIC_VAR_ALIASES,
+                    kind="static feature",
+                )
+            if not vars_to_use:
+                return None
+
             s_list = []
-            for v in s_ds.data_vars:
-                if v == "spatial_ref":
-                    continue
+            for v in vars_to_use:
                 arr = s_ds[v].values
                 if v in static_norm:
                     arr = (arr - static_norm[v]["mean"]) / static_norm[v]["std"]
@@ -748,7 +786,6 @@ class ModelEvaluator:
             for f in eval_dir.iterdir()
             if (f / "x.nc").exists() and (f / "y.nc").exists()
         ])
-        sample_x = eval_folders[0] / "x.nc"
 
         loader = self._build_dataloader(split=split, batch_size=512)
 
@@ -792,7 +829,11 @@ class ModelEvaluator:
                 [n.lower().startswith("month") for n in dyn_names], dtype=bool
             )
         else:
-            dyn_names, is_month = self._resolve_dynamic_names(sample_x, dynamic_dim)
+            dyn_names, is_month = loader.get_dynamic_feature_names(
+                include_month_onehot=True
+            )
+            dyn_names = dyn_names[:dynamic_dim]
+            is_month = is_month[:dynamic_dim]
 
         model.eval()
         wrapper_bg = DynamicSHAPWrapper(model, xs_bg)
