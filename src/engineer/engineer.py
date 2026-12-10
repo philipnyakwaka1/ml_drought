@@ -3,7 +3,8 @@ src/engineer/engineer.py
 
 Data engineering module updated for GEE preprocessed data, Lees et al. (2022),
 leakage-free spatiotemporal county splitting, strict mutual exclusion of competing
-vegetation indices, and flexible predictor inclusion/exclusion for ablation studies.
+vegetation indices, dataset/alias-aware variable filtering, and flexible predictor
+inclusion/exclusion for ablation studies.
 """
 
 import calendar
@@ -58,6 +59,35 @@ KENYA_COUNTY_SPLIT: Dict[str, List[str]] = {
 
 VEGETATION_INDEX_VARS = ("modis_VCI3M", "modis_VCI", "ndvi")
 
+DYNAMIC_VAR_ALIASES: Dict[str, List[str]] = {
+    "vci3m": ["modis_VCI3M"],
+    "modis_vci3m": ["modis_VCI3M"],
+    "vci1m": ["modis_VCI"],
+    "vci": ["modis_VCI"],
+    "modis_vci": ["modis_VCI"],
+    "ndvi": ["ndvi"],
+    "precipitation": ["chirps", "precipitation"],
+    "precip": ["chirps", "precipitation"],
+    "chirps": ["chirps"],
+    "lst": ["lst_day"],
+    "lst_day": ["lst_day"],
+    "pet": ["potential_evaporation", "pev"],
+    "potential_evaporation": ["potential_evaporation", "pev"],
+    "pev": ["potential_evaporation", "pev"],
+    "evaporation": ["total_evaporation", "e"],
+    "soil_moisture": ["*soil_water*", "swvl*"],
+}
+
+STATIC_VAR_ALIASES: Dict[str, List[str]] = {
+    "srtm": ["elevation", "slope", "aspect", "curvature", "srtm", "dem", "*srtm*", "*dem*"],
+    "dem": ["elevation", "slope", "aspect", "srtm", "dem", "*dem*"],
+    "terrain": ["elevation", "slope", "aspect", "curvature", "*srtm*"],
+    "pixel_means": ["*_pixel_mean"],
+    "climatology": ["*_pixel_mean", "*_global_mean"],
+    "soil": ["*soil*", "*clay*", "*sand*", "*silt*", "*soc*", "*bdod*", "*cec*", "*phh2o*"],
+    "soilgrids": ["*soil*", "*clay*", "*sand*", "*silt*", "*soc*", "*bdod*", "*cec*", "*phh2o*"],
+}
+
 
 def _normalize_county_name(name: str) -> str:
     """Normalize county names across GPKG spelling/punctuation variants."""
@@ -73,21 +103,59 @@ def _filter_var_list(
     include: Optional[Sequence[str]] = None,
     exclude: Optional[Sequence[str]] = None,
     protected: Optional[Sequence[str]] = None,
+    aliases: Optional[Dict[str, List[str]]] = None,
+    source_map: Optional[Dict[str, str]] = None,
 ) -> List[str]:
-    """Filter variable names with exact, case-insensitive, or wildcard patterns."""
+    """
+    Filter variable names supporting:
+      1. Exact or case-insensitive variable names
+      2. Source dataset folder keys (e.g., 'srtm' -> variables from `srtm_preprocessed`)
+      3. Semantic aliases (e.g., 'srtm' -> elevation/slope/aspect, 'pixel_means' -> *_pixel_mean)
+      4. Wildcard patterns (`fnmatch`)
+    """
+    aliases = aliases or {}
+    source_map = source_map or {}
     protected_set = set(protected or [])
+    avail_lower = {v.lower(): v for v in available}
 
     def _match(patterns: Sequence[str]) -> List[str]:
         hits: List[str] = []
         for pat in patterns:
             p = str(pat).strip()
             p_low = p.lower()
+
+            if p in available:
+                if p not in hits:
+                    hits.append(p)
+                continue
+            if p_low in avail_lower:
+                v = avail_lower[p_low]
+                if v not in hits:
+                    hits.append(v)
+                continue
+
+            src_hits = [v for v in available if source_map.get(v, "").lower() == p_low]
+            if src_hits:
+                for v in src_hits:
+                    if v not in hits:
+                        hits.append(v)
+                continue
+
+            if p_low in aliases:
+                for ap in aliases[p_low]:
+                    ap_low = ap.lower()
+                    for v in available:
+                        if (
+                            v == ap
+                            or v.lower() == ap_low
+                            or fnmatch.fnmatch(v.lower(), ap_low)
+                        ):
+                            if v not in hits:
+                                hits.append(v)
+                continue
+
             for v in available:
-                if (
-                    v == p
-                    or v.lower() == p_low
-                    or fnmatch.fnmatch(v.lower(), p_low)
-                ):
+                if fnmatch.fnmatch(v, p) or fnmatch.fnmatch(v.lower(), p_low):
                     if v not in hits:
                         hits.append(v)
         return hits
@@ -301,6 +369,7 @@ class EALSTMDataEngineer:
             )
 
         datasets = []
+        source_map: Dict[str, str] = {}
         for f in files:
             ds = xr.open_dataset(f)
             if "spatial_ref" in ds.data_vars or "spatial_ref" in ds.coords:
@@ -313,6 +382,17 @@ class EALSTMDataEngineer:
                     ds, target_variable=target_variable
                 )
 
+            # Infer dataset folder key (e.g., `srtm_preprocessed` -> `srtm`)
+            parent_name = f.parent.name
+            dataset_key = (
+                parent_name[: -len("_preprocessed")]
+                if parent_name.endswith("_preprocessed")
+                else parent_name
+            )
+            for v in ds.data_vars:
+                source_map[str(v)] = dataset_key
+                ds[v].attrs["source_dataset"] = dataset_key
+
             datasets.append(ds)
 
         base_ds = datasets[0]
@@ -321,11 +401,14 @@ class EALSTMDataEngineer:
 
         avail = list(base_ds.data_vars)
         protected = [target_variable] if (not static and target_variable) else None
+        aliases = STATIC_VAR_ALIASES if static else DYNAMIC_VAR_ALIASES
         keep = _filter_var_list(
             avail,
             include=include_vars,
             exclude=exclude_vars,
             protected=protected,
+            aliases=aliases,
+            source_map=source_map,
         )
         drop_list = [v for v in avail if v not in keep]
         if drop_list:
@@ -363,7 +446,9 @@ class EALSTMDataEngineer:
         if pixel_means_bool:
             pixel_means = train_slice.mean(dim="time", skipna=True)
             for var in pixel_means.data_vars:
-                static_mean_vars[f"{var}_pixel_mean"] = pixel_means[var]
+                da_pm = pixel_means[var]
+                da_pm.attrs["source_dataset"] = "pixel_means"
+                static_mean_vars[f"{var}_pixel_mean"] = da_pm
 
         if global_means_bool:
             global_src = (
@@ -373,7 +458,9 @@ class EALSTMDataEngineer:
             )
             global_means = global_src.mean(dim=["lat", "lon", "time"], skipna=True)
             for var in global_means.data_vars:
-                static_mean_vars[f"{var}_global_mean"] = global_means[var]
+                da_gm = global_means[var]
+                da_gm.attrs["source_dataset"] = "global_means"
+                static_mean_vars[f"{var}_global_mean"] = da_gm
 
         return xr.Dataset(static_mean_vars)
 
@@ -415,10 +502,16 @@ class EALSTMDataEngineer:
 
         if len(static_ds.data_vars) > 0:
             avail_static = list(static_ds.data_vars)
+            source_map = {
+                str(v): str(static_ds[v].attrs.get("source_dataset", ""))
+                for v in avail_static
+            }
             keep_static = _filter_var_list(
                 avail_static,
                 include=include_static_vars,
                 exclude=exclude_static_vars,
+                aliases=STATIC_VAR_ALIASES,
+                source_map=source_map,
             )
             drop_static = [v for v in avail_static if v not in keep_static]
             if drop_static:

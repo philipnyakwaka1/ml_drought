@@ -12,6 +12,7 @@ import fnmatch
 from pathlib import Path
 import pickle
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -39,8 +40,8 @@ DYNAMIC_VAR_ALIASES: Dict[str, List[str]] = {
 }
 
 STATIC_VAR_ALIASES: Dict[str, List[str]] = {
-    "srtm": ["elevation", "slope", "aspect", "curvature", "srtm", "dem", "*srtm*"],
-    "dem": ["elevation", "slope", "aspect", "srtm", "dem"],
+    "srtm": ["elevation", "slope", "aspect", "curvature", "srtm", "dem", "*srtm*", "*dem*"],
+    "dem": ["elevation", "slope", "aspect", "srtm", "dem", "*dem*"],
     "terrain": ["elevation", "slope", "aspect", "curvature", "*srtm*"],
     "pixel_means": ["*_pixel_mean"],
     "climatology": ["*_pixel_mean", "*_global_mean"],
@@ -81,13 +82,16 @@ def resolve_selected_variables(
     include: Optional[Sequence[str]] = None,
     exclude: Optional[Sequence[str]] = None,
     aliases: Optional[Dict[str, List[str]]] = None,
+    source_map: Optional[Dict[str, str]] = None,
     kind: str = "variable",
 ) -> List[str]:
     """
     Filter `available` variable names using optional `include` and `exclude`
-    selectors (supporting exact names, case-insensitive aliases, and fnmatch wildcards).
+    selectors (supporting exact names, source dataset tags, case-insensitive
+    aliases, and fnmatch wildcards).
     """
     aliases = aliases or {}
+    source_map = source_map or {}
     avail_lower = {v.lower(): v for v in available}
 
     def _expand(patterns: Sequence[str], strict: bool) -> List[str]:
@@ -101,6 +105,8 @@ def resolve_selected_variables(
                 hits = [pat_clean]
             elif pat_low in avail_lower:
                 hits = [avail_lower[pat_low]]
+            elif any(source_map.get(v, "").lower() == pat_low for v in available):
+                hits = [v for v in available if source_map.get(v, "").lower() == pat_low]
             elif pat_low in aliases:
                 alias_pats = aliases[pat_low]
                 hits = [
@@ -323,7 +329,6 @@ class EALSTMDataLoader:
                 with static_norm_path.open("rb") as f:
                     self.static_norm = pickle.load(f)
 
-        # Load only the requested teleconnection indices (e.g., ['dmi'] or ['nino34', 'dmi'])
         self.teleconn_series: Dict[str, pd.Series] = {}
         if self.use_teleconnections:
             default_paths: Dict[str, Path] = {
@@ -354,15 +359,17 @@ class EALSTMDataLoader:
                 self.teleconn_series[key] = series
                 self.dynamic_norm[key] = stats
 
-        # Backward-compatible attributes
         self.nino_series: Optional[pd.Series] = self.teleconn_series.get("nino34")
         self.dmi_series: Optional[pd.Series] = self.teleconn_series.get("dmi")
 
-        # Resolve active dynamic variables from the first sample folder
         with xr.open_dataset(self.data_folders[0] / "x.nc") as sample_x, xr.open_dataset(
             self.data_folders[0] / "y.nc"
         ) as sample_y:
             raw_dyn = [v for v in sample_x.data_vars if v != "spatial_ref"]
+            dyn_source_map = {
+                str(v): str(sample_x[v].attrs.get("source_dataset", ""))
+                for v in raw_dyn
+            }
             y_var = list(sample_y.data_vars)[0]
 
         competing_vi = self._competing_vegetation_indices(y_var)
@@ -376,6 +383,7 @@ class EALSTMDataLoader:
             include=self.include_dynamic_vars,
             exclude=combined_dyn_exclude,
             aliases=DYNAMIC_VAR_ALIASES,
+            source_map=dyn_source_map,
             kind="dynamic predictor",
         )
         if not self.active_dynamic_vars:
@@ -384,7 +392,6 @@ class EALSTMDataLoader:
                 "At least one dynamic predictor is required."
             )
 
-        # Load and filter static variables once into memory (no open file handle leak)
         self.static_ds: Optional[xr.Dataset] = None
         self.active_static_vars: List[str] = []
         static_file = self.data_path / "features/static/data.nc"
@@ -392,11 +399,16 @@ class EALSTMDataLoader:
         if self.use_static and static_file.exists():
             with xr.open_dataset(static_file) as s_ds:
                 avail_static = [v for v in s_ds.data_vars if v != "spatial_ref"]
+                static_source_map = {
+                    str(v): str(s_ds[v].attrs.get("source_dataset", ""))
+                    for v in avail_static
+                }
                 self.active_static_vars = resolve_selected_variables(
                     available=avail_static,
                     include=self.include_static_vars,
                     exclude=self.exclude_static_vars,
                     aliases=STATIC_VAR_ALIASES,
+                    source_map=static_source_map,
                     kind="static feature",
                 )
                 if self.active_static_vars:
@@ -458,7 +470,6 @@ class EALSTMDataLoader:
             lons = x_ds.lon.values
             n_lat, n_lon = len(lats), len(lons)
 
-            # Build continuous gridded dynamic channels from active subset
             dyn_list = []
             for v in self.active_dynamic_vars:
                 da = x_ds[v].values
@@ -469,13 +480,14 @@ class EALSTMDataLoader:
                 dyn_list.append(da)
 
                 if self.monthly_aggs:
-                    sp_mean = np.nanmean(da, axis=(1, 2), keepdims=True)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", category=RuntimeWarning)
+                        sp_mean = np.nanmean(da, axis=(1, 2), keepdims=True)
                     sp_broadcast = np.broadcast_to(sp_mean, da.shape)
                     dyn_list.append(sp_broadcast)
 
             dyn_arr = np.stack(dyn_list, axis=-1)
 
-            # Optional monthly teleconnection broadcast (T, n_lat, n_lon, K)
             if self.use_teleconnections:
                 seq_periods = pd.DatetimeIndex(x_ds.time.values).to_period("M")
                 tele_cols = []
@@ -499,7 +511,6 @@ class EALSTMDataLoader:
                 )
                 dyn_arr = np.concatenate([dyn_arr, tele_grid], axis=-1)
 
-            # Month of year one-hot encoding (11 channels per Lees et al. Table 1)
             months = x_ds.time.dt.month.values
             month_oh = np.eye(12, dtype=np.float32)[months - 1][:, :11]
             month_oh_grid = np.broadcast_to(
@@ -513,13 +524,11 @@ class EALSTMDataLoader:
                 n_lat * n_lon, time_len, n_feats
             )
 
-            # Spatial meshgrid
             lon_grid, lat_grid = np.meshgrid(lons, lats)
             latlon_flat = np.stack(
                 [lat_grid.flatten(), lon_grid.flatten()], axis=-1
             )
 
-            # Static features alignment (supports full, subsetted, or completely omitted static features)
             if self.use_static and self.static_ds is not None and self.active_static_vars:
                 static_aligned = self.static_ds.sel(lat=x_ds.lat, lon=x_ds.lon)
                 static_list = []
@@ -538,7 +547,6 @@ class EALSTMDataLoader:
             else:
                 static_flat = np.zeros((n_lat * n_lon, 0), dtype=np.float32)
 
-            # Target normalization
             y_vals = y_ds[y_var].values.squeeze()
             if self.normalize and y_var in self.dynamic_norm:
                 y_vals = (
@@ -546,7 +554,6 @@ class EALSTMDataLoader:
                 ) / self.dynamic_norm[y_var]["std"]
             y_flat = y_vals.flatten()[:, np.newaxis]
 
-            # Drop missing and non-finite (NaN / ±inf) values across active features only
             valid = np.isfinite(y_flat.squeeze()) & np.isfinite(dyn_flat).all(
                 axis=(1, 2)
             )
