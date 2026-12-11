@@ -7,7 +7,8 @@ feature inclusion/exclusion/omission, dynamic predictor subsetting, configurable
 teleconnection inputs, multi-horizon lead-time support, optional validation set
 omission (`val_years=None` or `[]` -> checkpoint/early-stop on Train RMSE;
 non-empty `val_years` -> checkpoint/early-stop on Val RMSE), dynamic experiment
-naming, and optional NDMA drought class weighting (Lees et al., 2022).
+naming, optional NDMA drought-stratified sampling, and optional NDMA drought
+class weighting (Lees et al., 2022).
 """
 
 import json
@@ -230,16 +231,13 @@ class StandardRecurrentModel:
     """
     Modular trainer for Vanilla LSTM (`model_type="lstm"`) and Bidirectional LSTM
     (`model_type="bilstm"`), supporting:
-      - Optional validation set control (`val_years` / `use_validation`):
-          * When `val_years` is `None` or `[]` (or `use_validation=False`), omits
-            validation data and checkpoints/early-stops on **Training RMSE**.
-          * When `val_years` is a non-empty list (e.g., `[2020, 2021, 2022]`) or
-            `use_validation=True`, checkpoints/early-stops on **Validation RMSE**.
+      - Optional validation set control (`val_years` / `use_validation`)
       - Multi-horizon lead times (`forecast_horizon=1, 3, 6`)
       - Dynamic experiment naming when `experiment=None`
       - Full static feature subsetting/omission (`use_static`, `include_static_vars`, `exclude_static_vars`)
       - Dynamic variable filtering (`include_dynamic_vars`, `exclude_dynamic_vars`)
       - Flexible teleconnection indices (`teleconnection_vars=["dmi"]`, etc.)
+      - Stratified NDMA drought sampling (`sampling_strategy="none" | "stratified_oversample" | "stratified_undersample"`)
       - Optional NDMA severe/extreme drought class weighting (`use_class_weights`, `drought_class_weights`)
     """
 
@@ -271,6 +269,9 @@ class StandardRecurrentModel:
         target_variable: Optional[str] = None,
         use_class_weights: bool = False,
         drought_class_weights: Optional[Union[Sequence[float], Dict[str, float]]] = None,
+        sampling_strategy: str = "none",
+        sampling_power: float = 0.5,
+        majority_cap_ratio: float = 1.2,
         feature_experiment: Optional[str] = None,
         nino_path: Optional[Union[str, Path]] = None,
         dmi_path: Optional[Union[str, Path]] = None,
@@ -313,9 +314,6 @@ class StandardRecurrentModel:
             list(exclude_static_vars) if exclude_static_vars is not None else None
         )
 
-        # Resolve validation split usage:
-        # None or [] -> omit validation set and checkpoint on Training RMSE
-        # non-empty list (e.g. [2020, 2021, 2022]) -> use validation set & Val RMSE
         if use_validation is not None:
             self.use_validation = bool(use_validation)
             self.val_years: List[int] = [int(y) for y in val_years] if val_years is not None else []
@@ -337,6 +335,10 @@ class StandardRecurrentModel:
             use_class_weights=self.use_class_weights,
             drought_class_weights=drought_class_weights,
         )
+
+        self.sampling_strategy = str(sampling_strategy or "none").strip().lower()
+        self.sampling_power = float(sampling_power)
+        self.majority_cap_ratio = float(majority_cap_ratio)
 
         inferred_lb = (
             int(pred_months)
@@ -383,10 +385,10 @@ class StandardRecurrentModel:
             )
         )
 
-        self.experiment = (
-            experiment
-            if experiment is not None
-            else build_experiment_name(
+        if experiment is not None:
+            self.experiment = experiment
+        else:
+            auto_name = build_experiment_name(
                 base_name=self.feature_experiment,
                 model_type=self.model_type,
                 target_variable=self.target_variable,
@@ -403,7 +405,11 @@ class StandardRecurrentModel:
                 drought_class_weights=self.drought_class_weights,
                 use_validation=self.use_validation,
             )
-        )
+            if self.sampling_strategy == "stratified_oversample":
+                auto_name = f"{auto_name}_osamp"
+            elif self.sampling_strategy == "stratified_undersample":
+                auto_name = f"{auto_name}_usamp"
+            self.experiment = auto_name
 
         self.nino_path = nino_path
         self.dmi_path = dmi_path
@@ -437,6 +443,9 @@ class StandardRecurrentModel:
             dmi_path=self.dmi_path,
             teleconnection_paths=self.teleconnection_paths,
             teleconn_ref_period=self.teleconn_ref_period,
+            sampling_strategy=(self.sampling_strategy if mode == "train" else "none"),
+            sampling_power=self.sampling_power,
+            majority_cap_ratio=self.majority_cap_ratio,
             device=str(self.device),
             experiment=self.feature_experiment,
         )
@@ -476,6 +485,9 @@ class StandardRecurrentModel:
             "use_validation": self.use_validation,
             "val_years": self.val_years,
             "checkpoint_metric": "val_rmse" if self.use_validation else "train_rmse",
+            "sampling_strategy": self.sampling_strategy,
+            "sampling_power": self.sampling_power,
+            "majority_cap_ratio": self.majority_cap_ratio,
             "dynamic_size": dyn_dim,
             "static_size": stat_dim,
             "hidden_size": self.hidden_size,
@@ -561,7 +573,6 @@ class StandardRecurrentModel:
         val_years: Optional[Sequence[int]] = None,
         use_validation: Optional[bool] = None,
     ) -> StandardLSTMNetwork:
-        # Allow overriding validation flag directly in `.train(...)` as well as `__init__(...)`
         if use_validation is not None:
             self.use_validation = bool(use_validation)
             if val_years is not None:
@@ -624,6 +635,8 @@ class StandardRecurrentModel:
             f"Training {label} ({self.experiment}) on {self.device}\n"
             f"  Features: {self.feature_experiment} | Lookback: {self.pred_months}m | Lead Horizon: {self.forecast_horizon}m\n"
             f"  Validation: {val_desc}\n"
+            f"  Sampling Strategy: {self.sampling_strategy} "
+            f"(power={self.sampling_power}, cap_ratio={self.majority_cap_ratio})\n"
             f"  Active Dynamic Vars: {train_loader.active_dynamic_vars} | Teleconn: {self.teleconnection_vars}\n"
             f"  UseStatic={self.use_static} | Active Static Vars: {train_loader.active_static_vars}\n"
             f"  Drought Class Weighting: {weight_desc}\n"

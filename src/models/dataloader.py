@@ -4,7 +4,8 @@ src/models/dataloader.py
 PyTorch DataLoader with month one-hot encoding, configurable teleconnection
 selection (e.g., DMI-only, Niño 3.4-only, both, or none), flexible dynamic and
 static predictor subsetting for ablation studies, strict vegetation-index
-mutual exclusion, and safe file handling.
+mutual exclusion, optional NDMA drought-stratified sampling (`stratified_oversample`
+with replacement or `stratified_undersample` without replacement), and safe file handling.
 """
 
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ import warnings
 import numpy as np
 import pandas as pd
 import torch
+from torch.utils.data import WeightedRandomSampler
 import xarray as xr
 
 
@@ -239,6 +241,12 @@ def load_teleconnection_series(
 
 
 class EALSTMDataLoader:
+    VALID_SAMPLING_STRATEGIES = (
+        "none",
+        "stratified_oversample",
+        "stratified_undersample",
+    )
+
     def __init__(
         self,
         data_path: Union[str, Path] = Path("data"),
@@ -261,6 +269,9 @@ class EALSTMDataLoader:
         dmi_path: Optional[Union[str, Path]] = None,
         teleconnection_paths: Optional[Dict[str, Union[str, Path]]] = None,
         teleconn_ref_period: Tuple[str, str] = ("2002-01", "2019-12"),
+        sampling_strategy: str = "none",
+        sampling_power: float = 0.5,
+        majority_cap_ratio: float = 1.2,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
     ) -> None:
         self.data_path = Path(data_path)
@@ -283,6 +294,18 @@ class EALSTMDataLoader:
             list(exclude_static_vars) if exclude_static_vars is not None else None
         )
         self.dummy_static_ones = dummy_static_ones
+
+        strat = str(sampling_strategy or "none").strip().lower()
+        if strat not in self.VALID_SAMPLING_STRATEGIES:
+            raise ValueError(
+                f"Invalid sampling_strategy '{sampling_strategy}'. "
+                f"Choose from {self.VALID_SAMPLING_STRATEGIES}."
+            )
+        # Never resample validation or test holdout sets
+        self.sampling_strategy: str = strat if mode == "train" else "none"
+        self.sampling_power: float = float(sampling_power)
+        self.majority_cap_ratio: float = float(majority_cap_ratio)
+        self._pooled_cache: Optional[Dict[str, torch.Tensor]] = None
 
         self.teleconnection_vars: List[str] = normalize_teleconnection_vars(
             use_teleconnections=use_teleconnections,
@@ -372,6 +395,7 @@ class EALSTMDataLoader:
             }
             y_var = list(sample_y.data_vars)[0]
 
+        self.target_variable = y_var
         competing_vi = self._competing_vegetation_indices(y_var)
         combined_dyn_exclude = list(self.exclude_dynamic_vars or [])
         for vi in competing_vi:
@@ -572,11 +596,130 @@ class EALSTMDataLoader:
                 y=y_flat[valid],
             )
 
+    def _ensure_pooled_train_cache(self) -> Dict[str, torch.Tensor]:
+        """
+        Preload all valid (x_d, x_s, pred_months, y) samples into CPU tensors once
+        and compute NDMA 5-tier drought class labels (0..4) for global stratified sampling.
+        """
+        if self._pooled_cache is not None:
+            return self._pooled_cache
+
+        if "vci" not in self.target_variable.lower():
+            raise ValueError(
+                f"Stratified NDMA drought sampling requires a VCI target, got '{self.target_variable}'."
+            )
+
+        xd_list, xs_list, pm_list, y_list = [], [], [], []
+        for folder in self.data_folders:
+            pair = self._extract_pairs(folder)
+            if pair.historical.shape[0] == 0:
+                continue
+            xd_list.append(torch.from_numpy(pair.historical).float())
+            xs_list.append(torch.from_numpy(pair.static).float())
+            pm_list.append(torch.from_numpy(pair.pred_months).long())
+            y_list.append(torch.from_numpy(pair.y).float())
+
+        x_d = torch.cat(xd_list, dim=0)
+        x_s = torch.cat(xs_list, dim=0)
+        pred_m = torch.cat(pm_list, dim=0)
+        y = torch.cat(y_list, dim=0)
+
+        y_np = y.squeeze(-1).numpy()
+        if self.normalize and self.target_variable in self.dynamic_norm:
+            mean_v = float(self.dynamic_norm[self.target_variable]["mean"])
+            std_v = float(self.dynamic_norm[self.target_variable]["std"])
+            y_vci = y_np * std_v + mean_v
+        else:
+            y_vci = y_np
+
+        cls_arr = np.full(y_vci.shape, 4, dtype=np.int64)  # >= 50: Wet
+        cls_arr[y_vci < 50.0] = 3                          # 35-50: Normal
+        cls_arr[y_vci < 35.0] = 2                          # 21-34: Moderate
+        cls_arr[y_vci < 20.0] = 1                          # 10-20: Severe
+        cls_arr[y_vci < 10.0] = 0                          # < 10 : Extreme
+
+        counts = np.bincount(cls_arr, minlength=5)
+        self._pooled_cache = {
+            "x_d": x_d,
+            "x_s": x_s,
+            "pred_months": pred_m,
+            "y": y,
+            "classes": torch.from_numpy(cls_arr).long(),
+            "class_counts": torch.from_numpy(counts).long(),
+        }
+        return self._pooled_cache
+
+    def _get_stratified_batches(
+        self,
+    ) -> Iterator[
+        Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ]:
+        cache = self._ensure_pooled_train_cache()
+        x_d = cache["x_d"]
+        x_s = cache["x_s"]
+        pred_m = cache["pred_months"]
+        y = cache["y"]
+        cls_np = cache["classes"].numpy()
+        counts = cache["class_counts"].numpy()
+        n_total = len(cls_np)
+
+        if self.sampling_strategy == "stratified_oversample":
+            # Smoothed inverse-frequency weights w_c = (1 / N_c) ** sampling_power
+            # replacement=True -> oversamples rare Extreme/Severe/Moderate pixels within each epoch
+            inv_w = np.zeros(5, dtype=np.float64)
+            nonzero = counts > 0
+            inv_w[nonzero] = (1.0 / counts[nonzero]) ** self.sampling_power
+            sample_w = torch.from_numpy(inv_w[cls_np]).double()
+            sampler = WeightedRandomSampler(
+                weights=sample_w,
+                num_samples=n_total,
+                replacement=True,
+            )
+            indices = np.fromiter(sampler, dtype=np.int64, count=n_total)
+
+        elif self.sampling_strategy == "stratified_undersample":
+            # Keep 100% of Extreme (0), Severe (1), and Moderate (2) samples once (zero duplicates),
+            # and draw a fresh random subset without replacement from Normal (3) and Wet (4) each epoch.
+            rng = np.random.default_rng()
+            drought_indices = [np.where(cls_np == c)[0] for c in (0, 1, 2)]
+            n_moderate = max(1, len(drought_indices[2]))
+            maj_cap = max(n_moderate, int(round(n_moderate * self.majority_cap_ratio)))
+
+            maj_indices = []
+            for c in (3, 4):
+                c_idx = np.where(cls_np == c)[0]
+                if len(c_idx) > maj_cap:
+                    c_idx = rng.choice(c_idx, size=maj_cap, replace=False)
+                maj_indices.append(c_idx)
+
+            indices = np.concatenate(drought_indices + maj_indices)
+            if self.shuffle:
+                rng.shuffle(indices)
+        else:
+            indices = np.arange(n_total)
+            if self.shuffle:
+                np.random.shuffle(indices)
+
+        n_epoch = len(indices)
+        for start in range(0, n_epoch, self.batch_size):
+            end = min(start + self.batch_size, n_epoch)
+            b_idx = torch.from_numpy(indices[start:end]).long()
+            yield (
+                x_d[b_idx].to(self.device, non_blocking=True),
+                x_s[b_idx].to(self.device, non_blocking=True),
+                pred_m[b_idx].to(self.device, non_blocking=True),
+                y[b_idx].to(self.device, non_blocking=True),
+            )
+
     def get_batches(
         self,
     ) -> Iterator[
         Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ]:
+        if self.sampling_strategy != "none":
+            yield from self._get_stratified_batches()
+            return
+
         folders = list(self.data_folders)
         if self.shuffle:
             np.random.shuffle(folders)
