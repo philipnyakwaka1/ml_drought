@@ -4,7 +4,9 @@ src/models/lstm.py
 Modular PyTorch implementations of Vanilla LSTM and Bidirectional LSTM (BiLSTM)
 with a default 64-unit ReLU dense readout head, L2 regularization, full static
 feature inclusion/exclusion/omission, dynamic predictor subsetting, configurable
-teleconnection inputs, multi-horizon lead-time support, dynamic experiment
+teleconnection inputs, multi-horizon lead-time support, optional validation set
+omission (`val_years=None` or `[]` -> checkpoint/early-stop on Train RMSE;
+non-empty `val_years` -> checkpoint/early-stop on Val RMSE), dynamic experiment
 naming, and optional NDMA drought class weighting (Lees et al., 2022).
 """
 
@@ -228,9 +230,13 @@ class StandardRecurrentModel:
     """
     Modular trainer for Vanilla LSTM (`model_type="lstm"`) and Bidirectional LSTM
     (`model_type="bilstm"`), supporting:
+      - Optional validation set control (`val_years` / `use_validation`):
+          * When `val_years` is `None` or `[]` (or `use_validation=False`), omits
+            validation data and checkpoints/early-stops on **Training RMSE**.
+          * When `val_years` is a non-empty list (e.g., `[2020, 2021, 2022]`) or
+            `use_validation=True`, checkpoints/early-stops on **Validation RMSE**.
       - Multi-horizon lead times (`forecast_horizon=1, 3, 6`)
-      - Dynamic experiment naming when `experiment=None` (concatenating horizon,
-        included/excluded dynamic & static predictors, teleconnections, and weights)
+      - Dynamic experiment naming when `experiment=None`
       - Full static feature subsetting/omission (`use_static`, `include_static_vars`, `exclude_static_vars`)
       - Dynamic variable filtering (`include_dynamic_vars`, `exclude_dynamic_vars`)
       - Flexible teleconnection indices (`teleconnection_vars=["dmi"]`, etc.)
@@ -258,6 +264,8 @@ class StandardRecurrentModel:
         exclude_static_vars: Optional[Sequence[str]] = None,
         use_teleconnections: bool = False,
         teleconnection_vars: Optional[Sequence[str]] = None,
+        val_years: Optional[Sequence[int]] = None,
+        use_validation: Optional[bool] = None,
         forecast_horizon: Optional[int] = None,
         pred_months: Optional[int] = None,
         target_variable: Optional[str] = None,
@@ -304,6 +312,19 @@ class StandardRecurrentModel:
         self.exclude_static_vars = (
             list(exclude_static_vars) if exclude_static_vars is not None else None
         )
+
+        # Resolve validation split usage:
+        # None or [] -> omit validation set and checkpoint on Training RMSE
+        # non-empty list (e.g. [2020, 2021, 2022]) -> use validation set & Val RMSE
+        if use_validation is not None:
+            self.use_validation = bool(use_validation)
+            self.val_years: List[int] = [int(y) for y in val_years] if val_years is not None else []
+        elif val_years is not None:
+            self.val_years = [int(y) for y in val_years]
+            self.use_validation = len(self.val_years) > 0
+        else:
+            self.val_years = []
+            self.use_validation = False
 
         self.teleconnection_vars: List[str] = normalize_teleconnection_vars(
             use_teleconnections=use_teleconnections,
@@ -358,6 +379,7 @@ class StandardRecurrentModel:
                 target_variable=self.target_variable,
                 pred_months=self.pred_months,
                 forecast_horizon=self.forecast_horizon,
+                use_validation=self.use_validation,
             )
         )
 
@@ -379,6 +401,7 @@ class StandardRecurrentModel:
                 teleconnection_vars=self.teleconnection_vars,
                 use_class_weights=self.use_class_weights,
                 drought_class_weights=self.drought_class_weights,
+                use_validation=self.use_validation,
             )
         )
 
@@ -393,7 +416,7 @@ class StandardRecurrentModel:
         )
         self.model_dir.mkdir(parents=True, exist_ok=True)
         self.model: Optional[StandardLSTMNetwork] = None
-        self.best_val_loss: float = float("inf")
+        self.best_rmse: float = float("inf")
 
     def _build_loader(self, mode: str, batch_size: int, shuffle: bool) -> EALSTMDataLoader:
         return EALSTMDataLoader(
@@ -450,6 +473,9 @@ class StandardRecurrentModel:
             "target_variable": self.target_variable,
             "pred_months": seq_len,
             "forecast_horizon": self.forecast_horizon,
+            "use_validation": self.use_validation,
+            "val_years": self.val_years,
+            "checkpoint_metric": "val_rmse" if self.use_validation else "train_rmse",
             "dynamic_size": dyn_dim,
             "static_size": stat_dim,
             "hidden_size": self.hidden_size,
@@ -532,9 +558,28 @@ class StandardRecurrentModel:
         num_epochs: int = 100,
         patience: int = 10,
         batch_size: int = 256,
+        val_years: Optional[Sequence[int]] = None,
+        use_validation: Optional[bool] = None,
     ) -> StandardLSTMNetwork:
+        # Allow overriding validation flag directly in `.train(...)` as well as `__init__(...)`
+        if use_validation is not None:
+            self.use_validation = bool(use_validation)
+            if val_years is not None:
+                self.val_years = [int(y) for y in val_years]
+        elif val_years is not None:
+            self.val_years = [int(y) for y in val_years]
+            self.use_validation = len(self.val_years) > 0
+
         train_loader = self._build_loader("train", batch_size=batch_size, shuffle=True)
-        val_loader = self._build_loader("val", batch_size=batch_size, shuffle=False)
+        val_loader: Optional[EALSTMDataLoader] = None
+        if self.use_validation:
+            val_dir = self.data_path / "features" / self.feature_experiment / "val"
+            if not val_dir.exists():
+                raise FileNotFoundError(
+                    f"Validation enabled (`val_years={self.val_years}`), but directory does not exist: {val_dir}. "
+                    "Pass `val_years=None` or `val_years=[]` to train and checkpoint on the training set."
+                )
+            val_loader = self._build_loader("val", batch_size=batch_size, shuffle=False)
 
         first_batch = next(train_loader.get_batches())
         if self.model is None:
@@ -558,7 +603,7 @@ class StandardRecurrentModel:
 
         optimizer = self._build_optimizer()
 
-        best_val_loss = float("inf")
+        best_rmse = float("inf")
         epochs_no_improve = 0
         label = "BiLSTM" if self.bidirectional else "Vanilla LSTM"
         dense_desc = (
@@ -569,10 +614,16 @@ class StandardRecurrentModel:
         weight_desc = (
             f"ON {self.drought_class_weights}" if self.use_class_weights else "OFF"
         )
+        val_desc = (
+            f"ON (years={self.val_years if self.val_years else 'from features/val'} | Checkpoint=Val RMSE)"
+            if self.use_validation
+            else "OFF (omitted | Checkpoint=Train RMSE)"
+        )
 
         print(
             f"Training {label} ({self.experiment}) on {self.device}\n"
             f"  Features: {self.feature_experiment} | Lookback: {self.pred_months}m | Lead Horizon: {self.forecast_horizon}m\n"
+            f"  Validation: {val_desc}\n"
             f"  Active Dynamic Vars: {train_loader.active_dynamic_vars} | Teleconn: {self.teleconnection_vars}\n"
             f"  UseStatic={self.use_static} | Active Static Vars: {train_loader.active_static_vars}\n"
             f"  Drought Class Weighting: {weight_desc}\n"
@@ -583,6 +634,9 @@ class StandardRecurrentModel:
         for epoch in range(1, num_epochs + 1):
             self.model.train()
             train_losses = []
+            train_sq_err = 0.0
+            train_count = 0
+
             for x_d, x_s, _, y in train_loader.get_batches():
                 optimizer.zero_grad()
                 pred = self.model(x_d, x_s)
@@ -591,51 +645,75 @@ class StandardRecurrentModel:
                 )
                 loss.backward()
                 optimizer.step()
-                train_losses.append(loss.item())
 
-            self.model.eval()
-            val_losses = []
-            val_mses = []
-            with torch.no_grad():
-                for x_d, x_s, _, y in val_loader.get_batches():
-                    pred = self.model(x_d, x_s)
-                    v_loss = self._compute_loss(
-                        pred, y, weight_tensor, target_mean, target_std
-                    )
-                    v_mse = F.mse_loss(pred, y)
-                    val_losses.append(v_loss.item())
-                    val_mses.append(v_mse.item())
+                train_losses.append(loss.item())
+                with torch.no_grad():
+                    train_sq_err += F.mse_loss(pred, y, reduction="sum").item()
+                    train_count += int(y.numel())
 
             avg_train_loss = float(np.mean(train_losses))
-            avg_val_loss = (
-                float(np.mean(val_losses)) if val_losses else float("nan")
-            )
-            avg_val_rmse = (
-                math.sqrt(float(np.mean(val_mses)))
-                if val_mses
+            avg_train_rmse = (
+                math.sqrt(train_sq_err / train_count)
+                if train_count > 0
                 else float("nan")
             )
 
-            print(
-                f"Epoch {epoch:03d} | Train Smooth L1: {avg_train_loss:.4f} | "
-                f"Val Smooth L1: {avg_val_loss:.4f} | Val RMSE: {avg_val_rmse:.4f}"
-            )
+            if self.use_validation and val_loader is not None:
+                self.model.eval()
+                val_losses = []
+                val_sq_err = 0.0
+                val_count = 0
+                with torch.no_grad():
+                    for x_d, x_s, _, y in val_loader.get_batches():
+                        pred = self.model(x_d, x_s)
+                        v_loss = self._compute_loss(
+                            pred, y, weight_tensor, target_mean, target_std
+                        )
+                        val_losses.append(v_loss.item())
+                        val_sq_err += F.mse_loss(pred, y, reduction="sum").item()
+                        val_count += int(y.numel())
 
-            if avg_val_loss < best_val_loss:
-                best_val_loss = avg_val_loss
-                self.best_val_loss = best_val_loss
+                avg_val_loss = (
+                    float(np.mean(val_losses)) if val_losses else float("nan")
+                )
+                avg_val_rmse = (
+                    math.sqrt(val_sq_err / val_count)
+                    if val_count > 0
+                    else float("nan")
+                )
+                monitor_rmse = avg_val_rmse
+                monitor_name = "Val RMSE"
+
+                print(
+                    f"Epoch {epoch:03d} | Train Smooth L1: {avg_train_loss:.4f} | "
+                    f"Train RMSE: {avg_train_rmse:.4f} | "
+                    f"Val Smooth L1: {avg_val_loss:.4f} | Val RMSE: {avg_val_rmse:.4f}"
+                )
+            else:
+                monitor_rmse = avg_train_rmse
+                monitor_name = "Train RMSE"
+                print(
+                    f"Epoch {epoch:03d} | Train Smooth L1: {avg_train_loss:.4f} | "
+                    f"Train RMSE: {avg_train_rmse:.4f}"
+                )
+
+            if monitor_rmse < best_rmse:
+                best_rmse = monitor_rmse
+                self.best_rmse = best_rmse
                 epochs_no_improve = 0
                 torch.save(
                     self.model.state_dict(), self.model_dir / "best_model.pt"
                 )
                 print(
-                    f"--> Saved best {label} weights "
-                    f"(Val Smooth L1: {best_val_loss:.4f} | Val RMSE: {avg_val_rmse:.4f})"
+                    f"--> Saved best {label} weights ({monitor_name}: {best_rmse:.4f})"
                 )
             else:
                 epochs_no_improve += 1
                 if epochs_no_improve >= patience:
-                    print(f"Early stopping triggered at epoch {epoch}.")
+                    print(
+                        f"Early stopping triggered at epoch {epoch} "
+                        f"(no improvement in {monitor_name} for {patience} epochs)."
+                    )
                     break
 
         self.model.load_state_dict(

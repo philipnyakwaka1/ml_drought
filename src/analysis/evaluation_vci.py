@@ -381,6 +381,12 @@ class ModelEvaluator:
     ) -> Dict[str, object]:
         model.eval()
         eval_dir = self.data_path / "features" / self.feature_experiment / split
+        if not eval_dir.exists():
+            raise FileNotFoundError(
+                f"Split directory '{split}' does not exist at {eval_dir}. "
+                "If this experiment omitted validation (`val_years=None` or `[]`), use `split='test'`."
+            )
+
         eval_folders = sorted(
             [
                 f

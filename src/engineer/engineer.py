@@ -2,9 +2,10 @@
 src/engineer/engineer.py
 
 Data engineering module updated for GEE preprocessed data, Lees et al. (2022),
-configurable forecast lead-time horizons (1, 3, 6+ months), leakage-free
-spatiotemporal county splitting, strict mutual exclusion of competing vegetation
-indices, dataset/alias-aware variable filtering, and dynamic experiment naming.
+configurable forecast lead-time horizons (1, 3, 6+ months), optional validation
+split omission (`val_years=None` or `[]`) for extended train/test periods,
+leakage-free spatiotemporal county splitting, strict mutual exclusion of competing
+vegetation indices, dataset/alias-aware variable filtering, and dynamic experiment naming.
 """
 
 import calendar
@@ -56,6 +57,22 @@ KENYA_COUNTY_SPLIT: Dict[str, List[str]] = {
         "Uasin Gishu", "Kisumu", "Murang'a",
     ],
 }
+
+
+def merge_val_counties_into_train(
+    county_split: Dict[str, List[str]] = KENYA_COUNTY_SPLIT,
+) -> Dict[str, List[str]]:
+    """
+    Return a 2-way (train / test) county split by folding the validation counties
+    into `train` while keeping the exact same `test` holdout counties intact.
+    Useful when omitting the validation set (`val_years=None` or `[]`).
+    """
+    return {
+        "train": list(county_split.get("train", [])) + list(county_split.get("val", [])),
+        "val": [],
+        "test": list(county_split.get("test", [])),
+    }
+
 
 VEGETATION_INDEX_VARS = ("modis_VCI3M", "modis_VCI", "ndvi")
 
@@ -121,12 +138,14 @@ def build_experiment_name(
     teleconnection_vars: Optional[Sequence[str]] = None,
     use_class_weights: bool = False,
     drought_class_weights: Optional[Sequence[float]] = None,
+    use_validation: bool = True,
 ) -> str:
     """
     Dynamically construct a self-describing, collision-free experiment directory name
     encoding model architecture, look-back window (`lb{N}`), forecast lead-time
     horizon (`h{H}` when H != 1), included/excluded dynamic and static predictors,
-    teleconnection indices, drought class weights, and target variable suffix.
+    teleconnection indices, drought class weights, validation flag (`noval`), and
+    target variable suffix.
     """
     t_up = target_variable.upper().strip()
     if t_up.endswith("VCI3M"):
@@ -171,6 +190,9 @@ def build_experiment_name(
     if use_class_weights and drought_class_weights:
         w_str = "_".join(f"{float(w):g}" for w in drought_class_weights)
         parts.append(f"w_{w_str}")
+
+    if not use_validation:
+        parts.append("noval")
 
     if base_name is None:
         parts.append(target_suffix)
@@ -275,6 +297,7 @@ class EALSTMDataEngineer:
         exclude_dynamic_vars: Optional[Sequence[str]] = None,
         include_static_vars: Optional[Sequence[str]] = None,
         exclude_static_vars: Optional[Sequence[str]] = None,
+        use_validation: bool = True,
     ) -> None:
         self.data_folder = Path(data_folder)
         self.process_static = process_static
@@ -296,6 +319,7 @@ class EALSTMDataEngineer:
                 exclude_dynamic_vars=exclude_dynamic_vars,
                 include_static_vars=include_static_vars,
                 exclude_static_vars=exclude_static_vars,
+                use_validation=use_validation,
             )
         )
 
@@ -317,10 +341,12 @@ class EALSTMDataEngineer:
         counties_path: Union[str, Path],
         county_split: Dict[str, List[str]],
         county_col: str = "adm1_name",
+        require_val: bool = True,
     ) -> Dict[str, xr.DataArray]:
         """
         Rasterize county polygons onto the model (lat, lon) grid and return
-        mutually exclusive 2D boolean DataArray masks for 'train', 'val', and 'test'.
+        mutually exclusive 2D boolean DataArray masks for 'train', 'test', and
+        (when non-empty / required) 'val'.
         """
         gdf = gpd.read_file(counties_path)
         if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
@@ -335,8 +361,12 @@ class EALSTMDataEngineer:
         gdf["_norm_name"] = gdf[county_col].apply(_normalize_county_name)
         available_names = set(gdf["_norm_name"].unique())
 
+        active_splits = ["train", "test"]
+        if require_val or bool(county_split.get("val")):
+            active_splits.insert(1, "val")
+
         norm_splits: Dict[str, set] = {}
-        for split_name in ("train", "val", "test"):
+        for split_name in active_splits:
             if split_name not in county_split or not county_split[split_name]:
                 raise ValueError(
                     f"county_split must define a non-empty '{split_name}' list."
@@ -349,14 +379,15 @@ class EALSTMDataEngineer:
                 )
             norm_splits[split_name] = norm_names
 
-        assert norm_splits["train"].isdisjoint(norm_splits["val"]), (
-            "County overlap between 'train' and 'val'!"
-        )
+        if "val" in norm_splits:
+            assert norm_splits["train"].isdisjoint(norm_splits["val"]), (
+                "County overlap between 'train' and 'val'!"
+            )
+            assert norm_splits["val"].isdisjoint(norm_splits["test"]), (
+                "County overlap between 'val' and 'test'!"
+            )
         assert norm_splits["train"].isdisjoint(norm_splits["test"]), (
             "County overlap between 'train' and 'test'!"
-        )
-        assert norm_splits["val"].isdisjoint(norm_splits["test"]), (
-            "County overlap between 'val' and 'test'!"
         )
 
         lon_grid, lat_grid = np.meshgrid(ds.lon.values, ds.lat.values)
@@ -384,16 +415,17 @@ class EALSTMDataEngineer:
                 dims=("lat", "lon"),
             )
 
-        assert not bool((masks["train"] & masks["val"]).any()), "Pixel overlap: train & val!"
+        if "val" in masks:
+            assert not bool((masks["train"] & masks["val"]).any()), "Pixel overlap: train & val!"
+            assert not bool((masks["val"] & masks["test"]).any()), "Pixel overlap: val & test!"
         assert not bool((masks["train"] & masks["test"]).any()), "Pixel overlap: train & test!"
-        assert not bool((masks["val"] & masks["test"]).any()), "Pixel overlap: val & test!"
 
         return masks
 
     def engineer(
         self,
-        test_years: Union[int, List[int]] = [2023, 2024, 2025],
-        val_years: Union[int, List[int]] = [2020, 2021, 2022],
+        test_years: Optional[Union[int, Sequence[int]]] = [2023, 2024, 2025],
+        val_years: Optional[Union[int, Sequence[int]]] = [2020, 2021, 2022],
         target_variable: str = "modis_VCI3M",
         pred_months: int = 3,
         forecast_horizon: Optional[int] = None,
@@ -409,11 +441,21 @@ class EALSTMDataEngineer:
         include_static_vars: Optional[Sequence[str]] = None,
         exclude_static_vars: Optional[Sequence[str]] = None,
     ) -> str:
-        if isinstance(test_years, int):
-            test_years = [test_years]
-        if isinstance(val_years, int):
-            val_years = [val_years]
+        if test_years is None:
+            test_years_list: List[int] = []
+        elif isinstance(test_years, int):
+            test_years_list = [test_years]
+        else:
+            test_years_list = [int(y) for y in test_years]
 
+        if val_years is None:
+            val_years_list: List[int] = []
+        elif isinstance(val_years, int):
+            val_years_list = [val_years]
+        else:
+            val_years_list = [int(y) for y in val_years]
+
+        has_val = len(val_years_list) > 0
         horizon = int(forecast_horizon) if forecast_horizon is not None else self.forecast_horizon
         if horizon < 1:
             raise ValueError(f"forecast_horizon must be >= 1, got {horizon}")
@@ -430,17 +472,19 @@ class EALSTMDataEngineer:
                 exclude_dynamic_vars=exclude_dynamic_vars,
                 include_static_vars=include_static_vars,
                 exclude_static_vars=exclude_static_vars,
+                use_validation=has_val,
             )
             self.output_folder = self.data_folder / "features" / self.name
             self.output_folder.mkdir(parents=True, exist_ok=True)
 
+        val_desc = str(val_years_list) if has_val else "None (omitted)"
         print(
             f"--- Engineering Dynamic Data ({self.name} | Target: {target_variable} | "
-            f"Lookback: {pred_months}m | Lead Horizon: {horizon}m) ---"
+            f"Lookback: {pred_months}m | Lead Horizon: {horizon}m | Val Years: {val_desc}) ---"
         )
         split_masks = self._process_dynamic(
-            test_years=test_years,
-            val_years=val_years,
+            test_years=test_years_list,
+            val_years=val_years_list,
             target_variable=target_variable,
             pred_months=pred_months,
             forecast_horizon=horizon,
@@ -455,8 +499,8 @@ class EALSTMDataEngineer:
         if self.process_static:
             print("--- Engineering Static & Climatology Signatures ---")
             self._process_static(
-                test_years=test_years,
-                val_years=val_years,
+                test_years=test_years_list,
+                val_years=val_years_list,
                 target_variable=target_variable,
                 global_means=global_means,
                 pixel_means=pixel_means,
@@ -579,7 +623,11 @@ class EALSTMDataEngineer:
 
         holdout_years = test_years + val_years
         min_year = int(dynamic_ds["time.year"].min())
-        max_train_year = min(holdout_years) - 1
+        max_train_year = (
+            min(holdout_years) - 1
+            if holdout_years
+            else int(dynamic_ds["time.year"].max())
+        )
 
         train_slice = dynamic_ds.sel(
             time=slice(f"{min_year}-01-01", f"{max_train_year}-12-31")
@@ -723,11 +771,13 @@ class EALSTMDataEngineer:
                 counties_path=counties_path,
                 county_split=county_split,
                 county_col=county_col,
+                require_val=(len(val_years) > 0),
             )
+            val_px = int(split_masks["val"].sum()) if "val" in split_masks else 0
             print(
                 "Spatial county split active -> "
                 f"Train pixels: {int(split_masks['train'].sum())}, "
-                f"Val pixels: {int(split_masks['val'].sum())}, "
+                f"Val pixels: {val_px}, "
                 f"Test pixels: {int(split_masks['test'].sum())}"
             )
 
@@ -788,16 +838,24 @@ class EALSTMDataEngineer:
         expected_length: Optional[int],
         split_masks: Optional[Dict[str, xr.DataArray]] = None,
     ) -> xr.Dataset:
-        earliest_holdout_year = min(test_years + val_years)
+        holdout_years = test_years + val_years
+        if holdout_years:
+            earliest_holdout_year = min(holdout_years)
+            train_cutoff = np.datetime64(f"{earliest_holdout_year}-01-01")
+            train_mask = ds.time.values < train_cutoff
+            train_ds = ds.isel(time=train_mask)
+        else:
+            train_ds = ds
 
-        train_cutoff = np.datetime64(f"{earliest_holdout_year}-01-01")
-        train_mask = ds.time.values < train_cutoff
-        train_ds = ds.isel(time=train_mask)
+        split_plan: List[Tuple[str, List[int]]] = []
+        if val_years:
+            split_plan.append(("val", sorted(val_years)))
+        if test_years:
+            split_plan.append(("test", sorted(test_years)))
 
-        split_plan = [("val", sorted(val_years)), ("test", sorted(test_years))]
         for split_name, years in split_plan:
             spatial_mask = (
-                split_masks[split_name] if split_masks is not None else None
+                split_masks.get(split_name) if split_masks is not None else None
             )
             for yr in years:
                 for mo in range(1, 13):
