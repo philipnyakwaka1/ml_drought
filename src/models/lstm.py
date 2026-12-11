@@ -3,13 +3,15 @@ src/models/lstm.py
 
 Modular PyTorch implementations of Vanilla LSTM and Bidirectional LSTM (BiLSTM)
 with a default 64-unit ReLU dense readout head, L2 regularization, full static
-feature inclusion/exclusion/omission, dynamic predictor subsetting, and
-configurable teleconnection inputs (e.g., DMI-only, Niño 3.4 + DMI, or none).
+feature inclusion/exclusion/omission, dynamic predictor subsetting, configurable
+teleconnection inputs, multi-horizon lead-time support, dynamic experiment
+naming, and optional NDMA drought class weighting (Lees et al., 2022).
 """
 
 import json
 import math
 from pathlib import Path
+import re
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -17,7 +19,83 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from src.engineer.engineer import build_experiment_name
 from .dataloader import EALSTMDataLoader, normalize_teleconnection_vars
+
+
+# Default NDMA 5-tier drought class weights:
+# [Extreme (<10), Severe (10-20), Moderate (21-34), Normal (35-50), Wet (>=50)]
+DEFAULT_DROUGHT_CLASS_WEIGHTS: List[float] = [3.0, 2.0, 1.0, 1.0, 1.0]
+
+
+def resolve_drought_class_weights(
+    use_class_weights: bool = False,
+    drought_class_weights: Optional[Union[Sequence[float], Dict[str, float]]] = None,
+) -> List[float]:
+    """
+    Normalize `drought_class_weights` into a 5-element list ordered by NDMA tier:
+    [Extreme (<10), Severe (10-20), Moderate (21-34), Normal (35-50), Wet (>=50)].
+    """
+    if not use_class_weights:
+        return [1.0, 1.0, 1.0, 1.0, 1.0]
+
+    if drought_class_weights is None:
+        return list(DEFAULT_DROUGHT_CLASS_WEIGHTS)
+
+    if isinstance(drought_class_weights, dict):
+        key_map = {
+            "extreme": 0,
+            "severe": 1,
+            "moderate": 2,
+            "normal": 3,
+            "wet": 4,
+        }
+        weights = [1.0, 1.0, 1.0, 1.0, 1.0]
+        for k, val in drought_class_weights.items():
+            k_low = str(k).strip().lower()
+            matched_idx = next(
+                (idx for prefix, idx in key_map.items() if k_low.startswith(prefix)),
+                None,
+            )
+            if matched_idx is None:
+                raise ValueError(
+                    f"Unknown NDMA drought class key '{k}'. "
+                    f"Expected keys starting with: {list(key_map.keys())}"
+                )
+            weights[matched_idx] = float(val)
+    else:
+        weights = [float(w) for w in drought_class_weights]
+        if len(weights) != 5:
+            raise ValueError(
+                f"drought_class_weights must have 5 elements "
+                f"[Extreme, Severe, Moderate, Normal, Wet], got {len(weights)}."
+            )
+
+    if any(w < 0.0 for w in weights) or sum(weights) <= 0.0:
+        raise ValueError(f"drought_class_weights must be non-negative with positive sum: {weights}")
+
+    return weights
+
+
+def _infer_horizon_from_name(name: str, default: int = 1) -> int:
+    m = re.search(r"(?:^|_)h(\d+)(?:_|$)", str(name).lower())
+    return int(m.group(1)) if m else default
+
+
+def _infer_lookback_from_name(name: str, default: int = 3) -> int:
+    m = re.search(r"(?:^|_)lb(\d+)(?:_|$)", str(name).lower())
+    return int(m.group(1)) if m else default
+
+
+def _infer_target_from_name(name: str, default: str = "modis_VCI3M") -> str:
+    low = str(name).lower()
+    if low.endswith("vci3m"):
+        return "modis_VCI3M"
+    if low.endswith("vci"):
+        return "modis_VCI"
+    if low.endswith("ndvi"):
+        return "ndvi"
+    return default
 
 
 class StandardLSTMNetwork(nn.Module):
@@ -149,10 +227,14 @@ class BiLSTMNetwork(StandardLSTMNetwork):
 class StandardRecurrentModel:
     """
     Modular trainer for Vanilla LSTM (`model_type="lstm"`) and Bidirectional LSTM
-    (`model_type="bilstm"`), supporting full static feature subsetting/omission
-    (`use_static`, `include_static_vars`, `exclude_static_vars`), dynamic variable
-    filtering (`include_dynamic_vars`, `exclude_dynamic_vars`), and flexible
-    teleconnection indices (`teleconnection_vars=["dmi"]`, etc.).
+    (`model_type="bilstm"`), supporting:
+      - Multi-horizon lead times (`forecast_horizon=1, 3, 6`)
+      - Dynamic experiment naming when `experiment=None` (concatenating horizon,
+        included/excluded dynamic & static predictors, teleconnections, and weights)
+      - Full static feature subsetting/omission (`use_static`, `include_static_vars`, `exclude_static_vars`)
+      - Dynamic variable filtering (`include_dynamic_vars`, `exclude_dynamic_vars`)
+      - Flexible teleconnection indices (`teleconnection_vars=["dmi"]`, etc.)
+      - Optional NDMA severe/extreme drought class weighting (`use_class_weights`, `drought_class_weights`)
     """
 
     VALID_MODELS = ("lstm", "bilstm")
@@ -176,13 +258,18 @@ class StandardRecurrentModel:
         exclude_static_vars: Optional[Sequence[str]] = None,
         use_teleconnections: bool = False,
         teleconnection_vars: Optional[Sequence[str]] = None,
+        forecast_horizon: Optional[int] = None,
+        pred_months: Optional[int] = None,
+        target_variable: Optional[str] = None,
+        use_class_weights: bool = False,
+        drought_class_weights: Optional[Union[Sequence[float], Dict[str, float]]] = None,
         feature_experiment: Optional[str] = None,
         nino_path: Optional[Union[str, Path]] = None,
         dmi_path: Optional[Union[str, Path]] = None,
         teleconnection_paths: Optional[Dict[str, Union[str, Path]]] = None,
         teleconn_ref_period: Tuple[str, str] = ("2002-01", "2019-12"),
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
-        experiment: str = "spatiotemporal_lstm_NDVI",
+        experiment: Optional[str] = None,
     ) -> None:
         model_type = model_type.lower().strip()
         if model_type not in self.VALID_MODELS:
@@ -223,13 +310,83 @@ class StandardRecurrentModel:
             teleconnection_vars=teleconnection_vars,
         )
         self.use_teleconnections: bool = len(self.teleconnection_vars) > 0
-        self.feature_experiment = feature_experiment or experiment
+
+        self.use_class_weights = bool(use_class_weights)
+        self.drought_class_weights: List[float] = resolve_drought_class_weights(
+            use_class_weights=self.use_class_weights,
+            drought_class_weights=drought_class_weights,
+        )
+
+        inferred_lb = (
+            int(pred_months)
+            if pred_months is not None
+            else (
+                _infer_lookback_from_name(feature_experiment, 3)
+                if feature_experiment
+                else 3
+            )
+        )
+        inferred_h = (
+            int(forecast_horizon)
+            if forecast_horizon is not None
+            else (
+                _infer_horizon_from_name(feature_experiment, 1)
+                if feature_experiment
+                else 1
+            )
+        )
+        inferred_target = (
+            target_variable
+            if target_variable is not None
+            else (
+                _infer_target_from_name(feature_experiment, "modis_VCI3M")
+                if feature_experiment
+                else "modis_VCI3M"
+            )
+        )
+
+        self.pred_months = inferred_lb
+        self.forecast_horizon = inferred_h
+        self.target_variable = inferred_target
+
+        self.feature_experiment = (
+            feature_experiment
+            if feature_experiment is not None
+            else build_experiment_name(
+                base_name=None,
+                model_type=self.model_type,
+                target_variable=self.target_variable,
+                pred_months=self.pred_months,
+                forecast_horizon=self.forecast_horizon,
+            )
+        )
+
+        self.experiment = (
+            experiment
+            if experiment is not None
+            else build_experiment_name(
+                base_name=self.feature_experiment,
+                model_type=self.model_type,
+                target_variable=self.target_variable,
+                pred_months=self.pred_months,
+                forecast_horizon=self.forecast_horizon,
+                include_dynamic_vars=self.include_dynamic_vars,
+                exclude_dynamic_vars=self.exclude_dynamic_vars,
+                monthly_aggs=self.monthly_aggs,
+                use_static=self.use_static,
+                include_static_vars=self.include_static_vars,
+                exclude_static_vars=self.exclude_static_vars,
+                teleconnection_vars=self.teleconnection_vars,
+                use_class_weights=self.use_class_weights,
+                drought_class_weights=self.drought_class_weights,
+            )
+        )
+
         self.nino_path = nino_path
         self.dmi_path = dmi_path
         self.teleconnection_paths = teleconnection_paths
         self.teleconn_ref_period = tuple(teleconn_ref_period)
         self.device = torch.device(device)
-        self.experiment = experiment
 
         self.model_dir = (
             self.data_path / "models" / self.experiment / self.model_type
@@ -268,6 +425,9 @@ class StandardRecurrentModel:
         loader: EALSTMDataLoader,
     ) -> None:
         dyn_dim = int(sample_dyn.shape[-1])
+        seq_len = int(sample_dyn.shape[1])
+        self.pred_months = seq_len
+
         effective_use_static = bool(
             self.use_static and len(loader.active_static_vars) > 0 and sample_stat.shape[-1] > 0
         )
@@ -287,6 +447,9 @@ class StandardRecurrentModel:
 
         config = {
             "model_type": self.model_type,
+            "target_variable": self.target_variable,
+            "pred_months": seq_len,
+            "forecast_horizon": self.forecast_horizon,
             "dynamic_size": dyn_dim,
             "static_size": stat_dim,
             "hidden_size": self.hidden_size,
@@ -307,6 +470,8 @@ class StandardRecurrentModel:
             "use_teleconnections": self.use_teleconnections,
             "teleconnection_vars": self.teleconnection_vars,
             "teleconn_ref_period": list(self.teleconn_ref_period),
+            "use_class_weights": self.use_class_weights,
+            "drought_class_weights": self.drought_class_weights,
             "feature_experiment": self.feature_experiment,
             "experiment": self.experiment,
         }
@@ -331,6 +496,37 @@ class StandardRecurrentModel:
             weight_decay=self.weight_decay,
         )
 
+    def _compute_loss(
+        self,
+        pred: torch.Tensor,
+        y: torch.Tensor,
+        weight_tensor: Optional[torch.Tensor],
+        target_mean: float,
+        target_std: float,
+    ) -> torch.Tensor:
+        """
+        Compute Smooth L1 loss, optionally weighted by NDMA 5-tier drought severity
+        following Lees et al. (2022):
+          Class 0: Extreme (<10)
+          Class 1: Severe (10-20)
+          Class 2: Moderate (21-34)
+          Class 3: Normal (35-50)
+          Class 4: Wet (>=50)
+        """
+        if weight_tensor is None:
+            return F.smooth_l1_loss(pred, y)
+
+        y_vci = y * target_std + target_mean
+        cls_idx = torch.full(y_vci.shape, 4, dtype=torch.long, device=y.device)
+        cls_idx[y_vci < 50.0] = 3
+        cls_idx[y_vci < 35.0] = 2
+        cls_idx[y_vci < 20.0] = 1
+        cls_idx[y_vci < 10.0] = 0
+
+        sample_weights = weight_tensor[cls_idx]
+        elem_loss = F.smooth_l1_loss(pred, y, reduction="none")
+        return (elem_loss * sample_weights).sum() / sample_weights.sum().clamp_min(1e-8)
+
     def train(
         self,
         num_epochs: int = 100,
@@ -344,8 +540,23 @@ class StandardRecurrentModel:
         if self.model is None:
             self._init_model(first_batch[0], first_batch[1], train_loader)
 
+        weight_tensor: Optional[torch.Tensor] = None
+        target_mean = 0.0
+        target_std = 1.0
+        if self.use_class_weights:
+            if "vci" not in self.target_variable.lower():
+                raise ValueError(
+                    f"use_class_weights=True is only supported for VCI targets, "
+                    f"got target_variable='{self.target_variable}'."
+                )
+            if self.target_variable in train_loader.dynamic_norm:
+                target_mean = float(train_loader.dynamic_norm[self.target_variable]["mean"])
+                target_std = float(train_loader.dynamic_norm[self.target_variable]["std"])
+            weight_tensor = torch.tensor(
+                self.drought_class_weights, dtype=torch.float32, device=self.device
+            )
+
         optimizer = self._build_optimizer()
-        criterion = nn.SmoothL1Loss()
 
         best_val_loss = float("inf")
         epochs_no_improve = 0
@@ -355,12 +566,16 @@ class StandardRecurrentModel:
             if self.dense_features
             else "Linear -> 1"
         )
+        weight_desc = (
+            f"ON {self.drought_class_weights}" if self.use_class_weights else "OFF"
+        )
 
         print(
             f"Training {label} ({self.experiment}) on {self.device}\n"
-            f"  Features: {self.feature_experiment}\n"
+            f"  Features: {self.feature_experiment} | Lookback: {self.pred_months}m | Lead Horizon: {self.forecast_horizon}m\n"
             f"  Active Dynamic Vars: {train_loader.active_dynamic_vars} | Teleconn: {self.teleconnection_vars}\n"
             f"  UseStatic={self.use_static} | Active Static Vars: {train_loader.active_static_vars}\n"
+            f"  Drought Class Weighting: {weight_desc}\n"
             f"  Architecture: Hidden={self.hidden_size}, Layers={self.num_layers}, "
             f"Head=[{dense_desc}], L2={self.weight_decay} (head_only={self.l2_head_only})"
         )
@@ -371,7 +586,9 @@ class StandardRecurrentModel:
             for x_d, x_s, _, y in train_loader.get_batches():
                 optimizer.zero_grad()
                 pred = self.model(x_d, x_s)
-                loss = criterion(pred, y)
+                loss = self._compute_loss(
+                    pred, y, weight_tensor, target_mean, target_std
+                )
                 loss.backward()
                 optimizer.step()
                 train_losses.append(loss.item())
@@ -382,7 +599,9 @@ class StandardRecurrentModel:
             with torch.no_grad():
                 for x_d, x_s, _, y in val_loader.get_batches():
                     pred = self.model(x_d, x_s)
-                    v_loss = criterion(pred, y)
+                    v_loss = self._compute_loss(
+                        pred, y, weight_tensor, target_mean, target_std
+                    )
                     v_mse = F.mse_loss(pred, y)
                     val_losses.append(v_loss.item())
                     val_mses.append(v_mse.item())

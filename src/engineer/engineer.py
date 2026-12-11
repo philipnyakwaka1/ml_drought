@@ -2,9 +2,9 @@
 src/engineer/engineer.py
 
 Data engineering module updated for GEE preprocessed data, Lees et al. (2022),
-leakage-free spatiotemporal county splitting, strict mutual exclusion of competing
-vegetation indices, dataset/alias-aware variable filtering, and flexible predictor
-inclusion/exclusion for ablation studies.
+configurable forecast lead-time horizons (1, 3, 6+ months), leakage-free
+spatiotemporal county splitting, strict mutual exclusion of competing vegetation
+indices, dataset/alias-aware variable filtering, and dynamic experiment naming.
 """
 
 import calendar
@@ -87,6 +87,95 @@ STATIC_VAR_ALIASES: Dict[str, List[str]] = {
     "soil": ["*soil*", "*clay*", "*sand*", "*silt*", "*soc*", "*bdod*", "*cec*", "*phh2o*"],
     "soilgrids": ["*soil*", "*clay*", "*sand*", "*silt*", "*soc*", "*bdod*", "*cec*", "*phh2o*"],
 }
+
+
+def _slug_token(token: str) -> str:
+    """Convert variable/dataset identifiers into clean, filesystem-safe experiment tags."""
+    s = str(token).strip().lower()
+    alias = {
+        "potential_evaporation": "pet",
+        "pev": "pet",
+        "modis_vci3m": "vci3m",
+        "modis_vci": "vci1m",
+        "lst_day": "lst",
+        "chirps": "precip",
+        "precipitation": "precip",
+    }
+    if s in alias:
+        return alias[s]
+    return re.sub(r"[^a-z0-9]+", "_", s).strip("_")
+
+
+def build_experiment_name(
+    base_name: Optional[str] = None,
+    model_type: str = "bilstm",
+    target_variable: str = "modis_VCI3M",
+    pred_months: int = 3,
+    forecast_horizon: int = 1,
+    include_dynamic_vars: Optional[Sequence[str]] = None,
+    exclude_dynamic_vars: Optional[Sequence[str]] = None,
+    monthly_aggs: bool = True,
+    use_static: bool = True,
+    include_static_vars: Optional[Sequence[str]] = None,
+    exclude_static_vars: Optional[Sequence[str]] = None,
+    teleconnection_vars: Optional[Sequence[str]] = None,
+    use_class_weights: bool = False,
+    drought_class_weights: Optional[Sequence[float]] = None,
+) -> str:
+    """
+    Dynamically construct a self-describing, collision-free experiment directory name
+    encoding model architecture, look-back window (`lb{N}`), forecast lead-time
+    horizon (`h{H}` when H != 1), included/excluded dynamic and static predictors,
+    teleconnection indices, drought class weights, and target variable suffix.
+    """
+    t_up = target_variable.upper().strip()
+    if t_up.endswith("VCI3M"):
+        target_suffix = "VCI3M"
+    elif t_up.endswith("VCI"):
+        target_suffix = "VCI"
+    elif t_up.endswith("NDVI"):
+        target_suffix = "NDVI"
+    else:
+        target_suffix = re.sub(r"[^A-Za-z0-9]+", "", target_variable)
+
+    if base_name is None:
+        parts = ["spatiotemporal", model_type.lower().strip()]
+        if pred_months != 3:
+            parts.append(f"lb{pred_months}")
+        if forecast_horizon != 1:
+            parts.append(f"h{forecast_horizon}")
+    else:
+        parts = [base_name]
+        if forecast_horizon != 1 and f"_h{forecast_horizon}" not in base_name.lower():
+            parts.append(f"h{forecast_horizon}")
+
+    if include_dynamic_vars:
+        parts.append("inc_" + "_".join(_slug_token(v) for v in include_dynamic_vars))
+    elif exclude_dynamic_vars:
+        parts.append("exc_" + "_".join(_slug_token(v) for v in exclude_dynamic_vars))
+
+    if not monthly_aggs:
+        parts.append("nospmean")
+
+    if not use_static:
+        parts.append("nostat")
+    else:
+        if include_static_vars:
+            parts.append("inc_" + "_".join(_slug_token(v) for v in include_static_vars))
+        elif exclude_static_vars:
+            parts.append("exc_" + "_".join(_slug_token(v) for v in exclude_static_vars))
+
+    if teleconnection_vars:
+        parts.append("_".join(_slug_token(t) for t in teleconnection_vars))
+
+    if use_class_weights and drought_class_weights:
+        w_str = "_".join(f"{float(w):g}" for w in drought_class_weights)
+        parts.append(f"w_{w_str}")
+
+    if base_name is None:
+        parts.append(target_suffix)
+
+    return "_".join(parts)
 
 
 def _normalize_county_name(name: str) -> str:
@@ -178,10 +267,37 @@ class EALSTMDataEngineer:
         data_folder: Union[str, Path] = Path("data"),
         process_static: bool = True,
         name: Optional[str] = None,
+        model_type: str = "bilstm",
+        target_variable: str = "modis_VCI3M",
+        pred_months: int = 3,
+        forecast_horizon: int = 1,
+        include_dynamic_vars: Optional[Sequence[str]] = None,
+        exclude_dynamic_vars: Optional[Sequence[str]] = None,
+        include_static_vars: Optional[Sequence[str]] = None,
+        exclude_static_vars: Optional[Sequence[str]] = None,
     ) -> None:
         self.data_folder = Path(data_folder)
         self.process_static = process_static
-        self.name = name if name is not None else self.name
+        self._explicit_name = name is not None
+        self.forecast_horizon = int(forecast_horizon)
+        if self.forecast_horizon < 1:
+            raise ValueError(f"forecast_horizon must be >= 1, got {self.forecast_horizon}")
+
+        self.name = (
+            name
+            if name is not None
+            else build_experiment_name(
+                base_name=None,
+                model_type=model_type,
+                target_variable=target_variable,
+                pred_months=pred_months,
+                forecast_horizon=self.forecast_horizon,
+                include_dynamic_vars=include_dynamic_vars,
+                exclude_dynamic_vars=exclude_dynamic_vars,
+                include_static_vars=include_static_vars,
+                exclude_static_vars=exclude_static_vars,
+            )
+        )
 
         self.interim_folder = self.data_folder / "interim"
         assert self.interim_folder.exists(), (
@@ -280,7 +396,9 @@ class EALSTMDataEngineer:
         val_years: Union[int, List[int]] = [2020, 2021, 2022],
         target_variable: str = "modis_VCI3M",
         pred_months: int = 3,
+        forecast_horizon: Optional[int] = None,
         expected_length: Optional[int] = 3,
+        model_type: str = "bilstm",
         global_means: bool = False,
         pixel_means: bool = True,
         counties_path: Optional[Union[str, Path]] = None,
@@ -290,18 +408,42 @@ class EALSTMDataEngineer:
         exclude_dynamic_vars: Optional[Sequence[str]] = None,
         include_static_vars: Optional[Sequence[str]] = None,
         exclude_static_vars: Optional[Sequence[str]] = None,
-    ) -> None:
+    ) -> str:
         if isinstance(test_years, int):
             test_years = [test_years]
         if isinstance(val_years, int):
             val_years = [val_years]
 
-        print(f"--- Engineering Dynamic Data (Target: {target_variable}) ---")
+        horizon = int(forecast_horizon) if forecast_horizon is not None else self.forecast_horizon
+        if horizon < 1:
+            raise ValueError(f"forecast_horizon must be >= 1, got {horizon}")
+        self.forecast_horizon = horizon
+
+        if not self._explicit_name:
+            self.name = build_experiment_name(
+                base_name=None,
+                model_type=model_type,
+                target_variable=target_variable,
+                pred_months=pred_months,
+                forecast_horizon=horizon,
+                include_dynamic_vars=include_dynamic_vars,
+                exclude_dynamic_vars=exclude_dynamic_vars,
+                include_static_vars=include_static_vars,
+                exclude_static_vars=exclude_static_vars,
+            )
+            self.output_folder = self.data_folder / "features" / self.name
+            self.output_folder.mkdir(parents=True, exist_ok=True)
+
+        print(
+            f"--- Engineering Dynamic Data ({self.name} | Target: {target_variable} | "
+            f"Lookback: {pred_months}m | Lead Horizon: {horizon}m) ---"
+        )
         split_masks = self._process_dynamic(
             test_years=test_years,
             val_years=val_years,
             target_variable=target_variable,
             pred_months=pred_months,
+            forecast_horizon=horizon,
             expected_length=expected_length,
             counties_path=counties_path,
             county_split=county_split,
@@ -326,6 +468,8 @@ class EALSTMDataEngineer:
                 include_static_vars=include_static_vars,
                 exclude_static_vars=exclude_static_vars,
             )
+
+        return self.name
 
     def _get_preprocessed_files(self, static: bool = False) -> List[Path]:
         interim = self.interim_folder / "static" if static else self.interim_folder
@@ -382,7 +526,6 @@ class EALSTMDataEngineer:
                     ds, target_variable=target_variable
                 )
 
-            # Infer dataset folder key (e.g., `srtm_preprocessed` -> `srtm`)
             parent_name = f.parent.name
             dataset_key = (
                 parent_name[: -len("_preprocessed")]
@@ -552,6 +695,7 @@ class EALSTMDataEngineer:
         val_years: List[int],
         target_variable: str,
         pred_months: int,
+        forecast_horizon: int,
         expected_length: Optional[int],
         counties_path: Optional[Union[str, Path]] = None,
         county_split: Optional[Dict[str, List[str]]] = None,
@@ -593,6 +737,7 @@ class EALSTMDataEngineer:
             val_years=val_years,
             target_variable=target_variable,
             pred_months=pred_months,
+            forecast_horizon=forecast_horizon,
             expected_length=expected_length,
             split_masks=split_masks,
         )
@@ -623,6 +768,7 @@ class EALSTMDataEngineer:
             train_ds=train_ds,
             target_variable=target_variable,
             pred_months=pred_months,
+            forecast_horizon=forecast_horizon,
             expected_length=expected_length,
             train_spatial_mask=(
                 split_masks["train"] if split_masks is not None else None
@@ -638,6 +784,7 @@ class EALSTMDataEngineer:
         val_years: List[int],
         target_variable: str,
         pred_months: int,
+        forecast_horizon: int,
         expected_length: Optional[int],
         split_masks: Optional[Dict[str, xr.DataArray]] = None,
     ) -> xr.Dataset:
@@ -660,6 +807,7 @@ class EALSTMDataEngineer:
                         target_month=mo,
                         target_variable=target_variable,
                         pred_months=pred_months,
+                        forecast_horizon=forecast_horizon,
                         expected_length=expected_length,
                         spatial_mask=spatial_mask,
                     )
@@ -673,6 +821,7 @@ class EALSTMDataEngineer:
         train_ds: xr.Dataset,
         target_variable: str,
         pred_months: int,
+        forecast_horizon: int,
         expected_length: Optional[int],
         train_spatial_mask: Optional[xr.DataArray] = None,
     ) -> None:
@@ -693,6 +842,7 @@ class EALSTMDataEngineer:
                 target_month=cur_month,
                 target_variable=target_variable,
                 pred_months=pred_months,
+                forecast_horizon=forecast_horizon,
                 expected_length=expected_length,
                 spatial_mask=train_spatial_mask,
             )
@@ -712,42 +862,50 @@ class EALSTMDataEngineer:
         target_month: int,
         target_variable: str,
         pred_months: int = 3,
+        forecast_horizon: int = 1,
         expected_length: Optional[int] = 3,
         spatial_mask: Optional[xr.DataArray] = None,
     ) -> Tuple[Optional[Dict[str, xr.Dataset]], date]:
         """
-        Extracts antecedent sequence [t-pred_months, t-1] for target month t.
-        When `spatial_mask` is provided, masks target `y` outside that split's
-        assigned counties so DataLoader selects strictly disjoint spatial pixels.
+        Extracts antecedent sequence `[t - forecast_horizon - pred_months + 1, t - forecast_horizon]`
+        for target month `t` at lead time `forecast_horizon` (in months).
+        Returns `(sample_dict, prev_target_month_end_date)` so sequential stepping
+        visits every target month `t` regardless of `forecast_horizon`.
         """
         max_target_date = date(
             year, target_month, calendar.monthrange(year, target_month)[1]
         )
-        _, _, max_train_date = minus_months(year, target_month, diff_months=1)
+        _, _, min_target_date = minus_months(year, target_month, diff_months=1)
+        _, _, max_train_date = minus_months(
+            year, target_month, diff_months=forecast_horizon
+        )
         _, _, min_train_date = minus_months(
-            year, target_month, diff_months=pred_months + 1
+            year, target_month, diff_months=forecast_horizon + pred_months
         )
 
         min_np = np.datetime64(str(min_train_date))
         max_train_np = np.datetime64(str(max_train_date))
+        min_target_np = np.datetime64(str(min_target_date))
         target_np = np.datetime64(str(max_target_date))
 
         x_cond = (ds.time.values > min_np) & (ds.time.values <= max_train_np)
-        y_cond = (ds.time.values > max_train_np) & (ds.time.values <= target_np)
+        y_cond = (ds.time.values > min_target_np) & (ds.time.values <= target_np)
 
         if np.sum(y_cond) != 1:
-            return None, max_train_date
+            return None, min_target_date
 
         if expected_length is not None and np.sum(x_cond) != expected_length:
-            return None, max_train_date
+            return None, min_target_date
 
         x_ds = ds.isel(time=x_cond)
         y_ds = ds.isel(time=y_cond)[[target_variable]]
+        x_ds.attrs["forecast_horizon"] = int(forecast_horizon)
+        y_ds.attrs["forecast_horizon"] = int(forecast_horizon)
 
         if spatial_mask is not None:
             y_ds = y_ds.where(spatial_mask)
 
-        return {"x": x_ds, "y": y_ds}, max_train_date
+        return {"x": x_ds, "y": y_ds}, min_target_date
 
     def _save(
         self,

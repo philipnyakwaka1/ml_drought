@@ -3,15 +3,16 @@ src/analysis/evaluation_vci.py
 
 Modular holdout evaluation for EA-LSTM, Vanilla LSTM, and BiLSTM across both
 VCI targets (VCI1M & VCI3M regression + 5-tier NDMA drought classification with
-per-class Precision/Recall/F1) and continuous NDVI targets, supporting full
-predictor, static-feature, and teleconnection ablations (e.g., DMI-only,
-SRTM-only static, or no static features), polygon county aggregation, guarded
-static embedding clustering, and cuDNN-safe SHAP attribution.
+per-class Precision/Recall/F1) and continuous NDVI targets, supporting multi-horizon
+lead times (1, 3, 6+ months), predictor/static/teleconnection ablations,
+drought class-weighting metadata, polygon county aggregation, guarded static
+embedding clustering, and cuDNN-safe SHAP attribution.
 """
 
 from contextlib import nullcontext
 from pathlib import Path
 import pickle
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import geopandas as gpd
@@ -123,6 +124,7 @@ class ModelEvaluator:
         experiment: str = "spatiotemporal_ealstm_VCI3M",
         feature_experiment: Optional[str] = None,
         model_type: str = "ealstm",
+        forecast_horizon: Optional[int] = None,
         monthly_aggs: Optional[bool] = None,
         include_dynamic_vars: Optional[Sequence[str]] = None,
         exclude_dynamic_vars: Optional[Sequence[str]] = None,
@@ -147,6 +149,17 @@ class ModelEvaluator:
             or cfg.get("feature_experiment")
             or experiment
         )
+
+        if forecast_horizon is not None:
+            self.forecast_horizon = int(forecast_horizon)
+        elif "forecast_horizon" in cfg:
+            self.forecast_horizon = int(cfg["forecast_horizon"])
+        else:
+            m = re.search(r"(?:^|_)h(\d+)(?:_|$)", self.feature_experiment.lower())
+            self.forecast_horizon = int(m.group(1)) if m else 1
+
+        self.use_class_weights = bool(cfg.get("use_class_weights", False))
+        self.drought_class_weights = cfg.get("drought_class_weights", [1.0, 1.0, 1.0, 1.0, 1.0])
 
         self.monthly_aggs: bool = (
             bool(monthly_aggs)
@@ -355,7 +368,10 @@ class ModelEvaluator:
         })
         class_df.to_csv(self.analysis_dir / "ndma_class_metrics.csv", index=False)
 
-        print(f"\n=== [{self.model_type.upper()} - {self.vci_short_name}] Per-Class NDMA Drought Performance ===")
+        print(
+            f"\n=== [{self.model_type.upper()} - {self.vci_short_name} (Lead {self.forecast_horizon}m)] "
+            f"Per-Class NDMA Drought Performance ==="
+        )
         print(class_df.to_string(index=False))
         print()
         return class_df
@@ -381,6 +397,8 @@ class ModelEvaluator:
 
         county_masks: Dict[str, np.ndarray] = {}
         with xr.open_dataset(eval_folders[0] / "x.nc") as ref_x:
+            if "forecast_horizon" in ref_x.attrs:
+                self.forecast_horizon = int(ref_x.attrs["forecast_horizon"])
             lats = ref_x.lat.values
             lons = ref_x.lon.values
             n_lat, n_lon = len(lats), len(lons)
@@ -462,7 +480,7 @@ class ModelEvaluator:
             within_one_acc = float(np.mean(np.abs(obs_cls - pred_cls) <= 1) * 100.0)
             print(
                 f"[{self.model_type.upper()}] Global {self.vci_short_name} Holdout "
-                f"({split.upper()}, {len(obs_vec):,} pixel-months) -> "
+                f"({split.upper()}, Lead {self.forecast_horizon}m, {len(obs_vec):,} pixel-months) -> "
                 f"RMSE: {rmse:.3f} | MAE: {mae:.3f} | R2: {r2:.3f} | r: {r:.3f} | "
                 f"Class Acc: {exact_acc:.1f}% (Within +/-1 Class: {within_one_acc:.1f}%)"
             )
@@ -471,7 +489,7 @@ class ModelEvaluator:
         else:
             print(
                 f"[{self.model_type.upper()}] Global {self.target_variable.upper()} Holdout "
-                f"({split.upper()}, {len(obs_vec):,} pixel-months) -> "
+                f"({split.upper()}, Lead {self.forecast_horizon}m, {len(obs_vec):,} pixel-months) -> "
                 f"RMSE: {rmse:.4f} | MAE: {mae:.4f} | R2: {r2:.3f} | r: {r:.3f}"
             )
 
@@ -518,6 +536,9 @@ class ModelEvaluator:
             "model_type": self.model_type,
             "experiment": self.experiment,
             "feature_experiment": self.feature_experiment,
+            "forecast_horizon": self.forecast_horizon,
+            "use_class_weights": self.use_class_weights,
+            "drought_class_weights": self.drought_class_weights,
             "active_dynamic_vars": loader.active_dynamic_vars,
             "active_static_vars": loader.active_static_vars,
             "teleconnection_vars": loader.teleconnection_vars,
@@ -566,7 +587,10 @@ class ModelEvaluator:
         metrics_df.to_csv(self.analysis_dir / "county_metrics.csv", index=False)
 
         short_target = self.vci_short_name if self.is_vci_target else self.target_variable.upper()
-        print(f"\n=== [{self.model_type.upper()} - {short_target}] County-Level Holdout Performance ===")
+        print(
+            f"\n=== [{self.model_type.upper()} - {short_target} (Lead {self.forecast_horizon}m)] "
+            f"County-Level Holdout Performance ==="
+        )
         print(metrics_df.to_string(index=False))
         print()
 
@@ -609,7 +633,7 @@ class ModelEvaluator:
                 linestyle="--",
                 marker="s",
                 markersize=3.0,
-                label=f"{self.model_type.upper()} Forecast (1-mo)",
+                label=f"{self.model_type.upper()} Forecast ({self.forecast_horizon}-mo)",
             )
             rmse_fmt = f"{row_m['RMSE']:.2f}" if self.is_vci_target else f"{row_m['RMSE']:.4f}"
             ax.set_title(
@@ -628,7 +652,8 @@ class ModelEvaluator:
             extra_ax.set_visible(False)
 
         fig.suptitle(
-            f"[{self.model_type.upper()}] Polygon-Aggregated County {y_label} Forecasts vs. Observations",
+            f"[{self.model_type.upper()} | {self.forecast_horizon}-Mo Lead] "
+            f"Polygon-Aggregated County {y_label} Forecasts vs. Observations",
             fontsize=12.5,
             fontweight="bold",
             y=1.005,
@@ -872,7 +897,10 @@ class ModelEvaluator:
             (row["feature"], round(float(row["mean_abs_shap"]), 4))
             for _, row in df.head(5).iterrows()
         ]
-        print(f"[{self.model_type.upper()} - {short_target}] Dynamic SHAP Top 5: {top_pairs}")
+        print(
+            f"[{self.model_type.upper()} - {short_target} (Lead {self.forecast_horizon}m)] "
+            f"Dynamic SHAP Top 5: {top_pairs}"
+        )
 
         plot_df = df.iloc[::-1]
         bar_main_color = "#1D4ED8" if self.is_vci_target else "#15803D"
@@ -890,11 +918,12 @@ class ModelEvaluator:
             plot_df["feature"], plot_df["mean_abs_shap"], color=colors, height=0.72
         )
         ax.set_xlabel(
-            f"Mean |SHAP Value| Across {seq_len} Antecedent Timesteps",
+            f"Mean |SHAP Value| Across {seq_len} Antecedent Timesteps (Lead {self.forecast_horizon}m)",
             fontsize=10,
         )
         ax.set_title(
-            f"Dynamic Feature Importance ({self.model_type.upper()} — {short_target} SHAP Attribution)",
+            f"Dynamic Feature Importance ({self.model_type.upper()} — {short_target}, "
+            f"{self.forecast_horizon}-Mo Lead SHAP)",
             fontsize=11.8,
             fontweight="bold",
         )
@@ -954,7 +983,8 @@ class ModelEvaluator:
         ax.set_xlabel(f"Observed {unit_label}")
         ax.set_ylabel(f"Predicted {unit_label}")
         ax.set_title(
-            f"[{self.model_type.upper()}] Holdout Test Scatter — {unit_label}\n"
+            f"[{self.model_type.upper()} | {self.forecast_horizon}-Mo Lead] "
+            f"Holdout Test Scatter — {unit_label}\n"
             f"RMSE = {rmse_str} | MAE = {mae_str} | $R^2$ = {r2:.3f}",
             fontweight="bold",
         )
@@ -990,7 +1020,8 @@ class ModelEvaluator:
         ax.set_xlabel("Predicted NDMA Class")
         ax.set_ylabel("Observed NDMA Class")
         ax.set_title(
-            f"[{self.model_type.upper()} — {self.vci_short_name}] NDMA Drought Confusion Matrix\n"
+            f"[{self.model_type.upper()} — {self.vci_short_name} ({self.forecast_horizon}-Mo Lead)] "
+            f"NDMA Drought Confusion Matrix\n"
             f"Exact: {exact_acc:.1f}% | Within +/-1 Class: {within_one_acc:.1f}%",
             fontweight="bold",
         )
