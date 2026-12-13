@@ -1,8 +1,5 @@
 from pathlib import Path
-import shutil
-import tempfile
 from typing import Optional
-import netCDF4 as nc4
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -178,7 +175,7 @@ class MODISLSTPreprocessor(BasePreProcessor):
             var: {
                 "dtype": "float32",
                 "zlib": True,
-                "complevel": 1,
+                "complevel": 4,
                 "_FillValue": np.float32(np.nan),
             }
             for var in self.OUTPUT_VARS
@@ -193,113 +190,45 @@ class MODISLSTPreprocessor(BasePreProcessor):
         subset_str: Optional[str] = "kenya",
         filename: Optional[str] = None,
     ) -> Path:
-        """
-        Sequentially merge monthly MODIS LST files along the time dimension
-        with low memory overhead (<100 MB RAM) and local SSD staging to avoid
-        Dask/HDF5 thread contention and Google Drive FUSE stalls.
-        """
-        if filename is None:
-            filename = (
-                f"data_{self.dataset}_{subset_str}.nc"
-                if subset_str is not None
-                else f"data_{self.dataset}.nc"
-            )
-
-        # Exclude any previously written or partial merged output file
-        files = [
-            f
-            for f in self.get_filepaths("interim")
-            if f.name != filename and not f.name.startswith(f"data_{self.dataset}")
-        ]
+        """Merge monthly MODIS LST files along the time dimension."""
+        files = self.get_filepaths("interim")
         if not files:
             raise FileNotFoundError(
-                f"No monthly interim NetCDF files found in {self.interim}"
+                f"No interim NetCDF files found in {self.interim}"
             )
 
-        files = sorted(
+        print(f"Merging {len(files)} monthly MODIS LST files...")
+
+        with xr.open_mfdataset(
             files,
-            key=lambda p: pd.Timestamp(self._parse_time_from_filename(p.name)),
-        )
-        timestamps = pd.DatetimeIndex(
-            [pd.Timestamp(self._parse_time_from_filename(p.name)) for p in files],
-            name="time",
-        )
-        self.validate_monthly_time(xr.Dataset(coords={"time": timestamps}))
+            combine="by_coords",
+            join="exact",
+            compat="equals",
+            chunks={"time": 12},
+        ) as source:
+            ds = source.sortby("time")
+            self.validate_monthly_time(ds)
 
-        print(f"Merging {len(files)} monthly MODIS LST files sequentially...")
+            if filename is None:
+                filename = (
+                    f"data_{self.dataset}_{subset_str}.nc"
+                    if subset_str is not None
+                    else f"data_{self.dataset}.nc"
+                )
 
-        with xr.open_dataset(files[0]) as ref:
-            lat_vals = ref["lat"].values
-            lon_vals = ref["lon"].values
-            lat_attrs = dict(ref["lat"].attrs)
-            lon_attrs = dict(ref["lon"].attrs)
-            var_attrs = {v: dict(ref[v].attrs) for v in self.OUTPUT_VARS}
-            spatial_ref_da = ref["spatial_ref"] if "spatial_ref" in ref else None
+            output_path = self.out_dir / filename
+            encoding = {
+                var: {
+                    "dtype": "float32",
+                    "zlib": True,
+                    "complevel": 4,
+                    "_FillValue": np.float32(np.nan),
+                }
+                for var in self.OUTPUT_VARS
+            }
 
-        output_path = self.out_dir / filename
-        ref_epoch = pd.Timestamp("2002-01-01")
-        time_nums = (timestamps - ref_epoch).days.to_numpy(dtype=np.int64)
-        chunk_shape = (1, min(256, len(lat_vals)), min(256, len(lon_vals)))
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            stage_path = Path(tmpdir) / filename
-            with nc4.Dataset(stage_path, "w", format="NETCDF4") as dst:
-                dst.createDimension("time", len(files))
-                dst.createDimension("lat", len(lat_vals))
-                dst.createDimension("lon", len(lon_vals))
-
-                t_var = dst.createVariable("time", "i8", ("time",))
-                t_var.units = "days since 2002-01-01 00:00:00"
-                t_var.calendar = "proleptic_gregorian"
-                t_var[:] = time_nums
-
-                lat_var = dst.createVariable("lat", "f8", ("lat",))
-                lat_var.setncatts(lat_attrs)
-                lat_var[:] = lat_vals
-
-                lon_var = dst.createVariable("lon", "f8", ("lon",))
-                lon_var.setncatts(lon_attrs)
-                lon_var[:] = lon_vals
-
-                if spatial_ref_da is not None:
-                    sref_var = dst.createVariable("spatial_ref", "i4", ())
-                    sref_var.setncatts(dict(spatial_ref_da.attrs))
-                    sref_var.assignValue(int(spatial_ref_da.values))
-
-                out_vars = {}
-                for var in self.OUTPUT_VARS:
-                    nc_v = dst.createVariable(
-                        var,
-                        "f4",
-                        ("time", "lat", "lon"),
-                        zlib=True,
-                        complevel=1,
-                        chunksizes=chunk_shape,
-                        fill_value=np.float32(np.nan),
-                    )
-                    nc_v.setncatts(var_attrs[var])
-                    if spatial_ref_da is not None:
-                        nc_v.grid_mapping = "spatial_ref"
-                    out_vars[var] = nc_v
-
-                for idx, filepath in enumerate(files):
-                    with xr.open_dataset(filepath) as src:
-                        if src.sizes["lat"] != len(lat_vals) or src.sizes["lon"] != len(lon_vals):
-                            raise ValueError(
-                                f"Grid shape mismatch in {filepath.name}: "
-                                f"expected ({len(lat_vals)}, {len(lon_vals)}), "
-                                f"got ({src.sizes['lat']}, {src.sizes['lon']})."
-                            )
-                        for var in self.OUTPUT_VARS:
-                            out_vars[var][idx, :, :] = (
-                                src[var].isel(time=0).values.astype(np.float32)
-                            )
-
-                    if (idx + 1) % 48 == 0 or (idx + 1) == len(files):
-                        print(f"  Written {idx + 1}/{len(files)} months...")
-
-            print(f"Copying merged file to {output_path}...")
-            shutil.copy2(stage_path, output_path)
+            print("Writing merged MODIS LST dataset...")
+            ds.to_netcdf(output_path, encoding=encoding)
 
         print(f"\n**** {output_path} Created! ****\n")
         return output_path
@@ -329,11 +258,6 @@ class MODISLSTPreprocessor(BasePreProcessor):
             if not regrid.exists():
                 raise FileNotFoundError(f"Reference grid not found: {regrid}")
             reference_grid = self.load_reference_grid(regrid)
-        else:
-            print(
-                "No reference grid provided; preserving native ~1 km MODIS LST "
-                "grid as reference output."
-            )
 
         nc_files = self.get_filepaths("raw")
         if not nc_files:

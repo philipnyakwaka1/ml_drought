@@ -5,7 +5,8 @@ Data engineering module updated for GEE preprocessed data, Lees et al. (2022),
 configurable forecast lead-time horizons (1, 3, 6+ months), optional validation
 split omission (`val_years=None` or `[]`) for extended train/test periods,
 leakage-free spatiotemporal county splitting, strict mutual exclusion of competing
-vegetation indices, dataset/alias-aware variable filtering, and dynamic experiment naming.
+vegetation and precipitation indices (VCI/VCI3M/NDVI and SPI/SPI3M),
+dataset/alias-aware variable filtering, and dynamic experiment naming.
 """
 
 import calendar
@@ -78,6 +79,7 @@ def merge_val_counties_into_train(
 
 
 VEGETATION_INDEX_VARS = ("modis_VCI3M", "modis_VCI", "ndvi")
+PRECIPITATION_INDEX_VARS = ("chirps_SPI3M", "chirps_SPI")
 
 DYNAMIC_VAR_ALIASES: Dict[str, List[str]] = {
     "vci3m": ["modis_VCI3M"],
@@ -86,6 +88,12 @@ DYNAMIC_VAR_ALIASES: Dict[str, List[str]] = {
     "vci": ["modis_VCI"],
     "modis_vci": ["modis_VCI"],
     "ndvi": ["ndvi"],
+    "spi3m": ["chirps_SPI3M"],
+    "spi_3m": ["chirps_SPI3M"],
+    "chirps_spi3m": ["chirps_SPI3M"],
+    "spi": ["chirps_SPI"],
+    "spi1m": ["chirps_SPI"],
+    "chirps_spi": ["chirps_SPI"],
     "precipitation": ["chirps", "precipitation"],
     "precip": ["chirps", "precipitation"],
     "chirps": ["chirps"],
@@ -117,6 +125,9 @@ def _slug_token(token: str) -> str:
         "pev": "pet",
         "modis_vci3m": "vci3m",
         "modis_vci": "vci1m",
+        "chirps_spi3m": "spi3m",
+        "spi_3m": "spi3m",
+        "chirps_spi": "spi",
         "lst_day": "lst",
         "chirps": "precip",
         "precipitation": "precip",
@@ -148,7 +159,7 @@ def build_experiment_name(
     encoding model architecture, look-back window (`lb{N}`), forecast lead-time
     horizon (`h{H}` when H != 1), included/excluded dynamic and static predictors,
     teleconnection indices, drought class weights, validation flag (`noval`), and
-    target variable suffix.
+    target variable suffix (`VCI3M`, `VCI`, `NDVI`, `SPI3M`, `SPI`).
     """
     t_up = target_variable.upper().strip()
     if t_up.endswith("VCI3M"):
@@ -157,6 +168,10 @@ def build_experiment_name(
         target_suffix = "VCI"
     elif t_up.endswith("NDVI"):
         target_suffix = "NDVI"
+    elif t_up.endswith("SPI3M") or t_up.endswith("SPI_3M"):
+        target_suffix = "SPI3M"
+    elif t_up.endswith("SPI"):
+        target_suffix = "SPI"
     else:
         target_suffix = re.sub(r"[^A-Za-z0-9]+", "", target_variable)
 
@@ -528,23 +543,46 @@ class EALSTMDataEngineer:
                 nc_files.extend(sorted(list(folder.glob("*.nc"))))
         return nc_files
 
-    def _drop_competing_vegetation_indices(
+    def _drop_competing_indices(
         self, ds: xr.Dataset, target_variable: Optional[str] = None
     ) -> xr.Dataset:
         """
-        Enforce strict mutual exclusion among vegetation indices (modis_VCI3M,
-        modis_VCI, ndvi) based on `target_variable` or experiment name suffix.
+        Enforce strict mutual exclusion among vegetation indices (`modis_VCI3M`,
+        `modis_VCI`, `ndvi`) and among precipitation indices (`chirps_SPI3M`,
+        `chirps_SPI`) based on `target_variable` or experiment name suffix:
+          - Predicting `modis_VCI3M`  -> drops `modis_VCI`, `ndvi`, and `chirps_SPI`.
+          - Predicting `modis_VCI`    -> drops `modis_VCI3M`, `ndvi`, and `chirps_SPI`.
+          - Predicting `ndvi`         -> drops `modis_VCI3M`, `modis_VCI`, and `chirps_SPI`.
+          - Predicting `chirps_SPI3M` -> drops `chirps_SPI` (and `modis_VCI`, `ndvi`).
+          - Predicting `chirps_SPI`   -> drops `chirps_SPI3M` (and `modis_VCI`, `ndvi`).
         """
         t_low = (target_variable or "").lower().strip()
         n_low = self.name.lower().strip()
 
         if t_low == "modis_vci3m" or (not t_low and n_low.endswith("vci3m")):
-            ds = ds.drop_vars(["modis_VCI", "ndvi"], errors="ignore")
+            ds = ds.drop_vars(["modis_VCI", "ndvi", "chirps_SPI", "SPI"], errors="ignore")
         elif t_low == "modis_vci" or (not t_low and n_low.endswith("vci")):
-            ds = ds.drop_vars(["modis_VCI3M", "ndvi"], errors="ignore")
+            ds = ds.drop_vars(["modis_VCI3M", "ndvi", "chirps_SPI", "SPI"], errors="ignore")
         elif t_low == "ndvi" or (not t_low and n_low.endswith("ndvi")):
-            ds = ds.drop_vars(["modis_VCI3M", "modis_VCI"], errors="ignore")
+            ds = ds.drop_vars(["modis_VCI3M", "modis_VCI", "chirps_SPI", "SPI"], errors="ignore")
+        elif t_low in ("chirps_spi3m", "spi3m", "spi_3m") or (
+            not t_low and n_low.endswith("spi3m")
+        ):
+            ds = ds.drop_vars(["chirps_SPI", "SPI", "modis_VCI", "ndvi"], errors="ignore")
+        elif t_low in ("chirps_spi", "spi", "spi1m") or (
+            not t_low and n_low.endswith("spi")
+        ):
+            ds = ds.drop_vars(
+                ["chirps_SPI3M", "SPI_3M", "SPI3M", "modis_VCI", "ndvi"],
+                errors="ignore",
+            )
         return ds
+
+    def _drop_competing_vegetation_indices(
+        self, ds: xr.Dataset, target_variable: Optional[str] = None
+    ) -> xr.Dataset:
+        """Backward-compatible wrapper around `_drop_competing_indices`."""
+        return self._drop_competing_indices(ds, target_variable=target_variable)
 
     def _make_dataset(
         self,
@@ -569,7 +607,7 @@ class EALSTMDataEngineer:
             if not static:
                 if "lst_night" in ds.data_vars or "lst_night" in ds.coords:
                     ds = ds.drop_vars("lst_night", errors="ignore")
-                ds = self._drop_competing_vegetation_indices(
+                ds = self._drop_competing_indices(
                     ds, target_variable=target_variable
                 )
 

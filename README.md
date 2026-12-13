@@ -1,2 +1,4 @@
 TODO:
 Drop sanity checks in LST preprocessing
+
+The pipeline should be modified to predict SPI as well. For this reason, I willmodify the chirps preprocessing pipeline to calculate SPI and 3 month rolling average of SPI. Just like VCI, when we predict SPI we must drop SPI_3M and vice versa. I will include the NDVI preprocessing so that you can borrow from the overal structure. Additionally, I would love to know how the global RMSE performs only the proposed arid counties (Turkana, Marsabit, Mandera, and Wajir). For this reason, the evaluator should include a separate colab script that will calculate all metrrics based only on this four counties. I have attached the engineer, dataloader, chirps, indices and ndvi classes. Moify any other script is necessary.Provide full scripts.
