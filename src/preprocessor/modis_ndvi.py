@@ -410,7 +410,7 @@ class MODISNDVIPreprocessor(BasePreProcessor):
         self,
         regrid: Path,
         subset_str: Optional[str] = "kenya",
-        regrid_method: str = "bilinear",
+        regrid_method: str = "conservative_normed",
         reference_period: Optional[Tuple[str, str]] = None,
         rolling_window: int = 3,
         n_processes: int = 1,
@@ -430,7 +430,7 @@ class MODISNDVIPreprocessor(BasePreProcessor):
 
         regrid_method : str
             xESMF regridding method.
-            Default is 'bilinear'.
+            Default is 'conservative_normed'.
 
         reference_period : Optional[Tuple[str, str]]
             Start and end dates defining the VCI climatological

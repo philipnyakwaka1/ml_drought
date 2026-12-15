@@ -17,7 +17,7 @@ class MODISLSTPreprocessor(BasePreProcessor):
         ...
 
     Expected input:
-        Bands / Variables: LST_Day_1km, LST_Night_1km
+        Bands / Variables: LST_Day_1km
         Dimensions: (band, y, x) or named variables on (y, x) / (lat, lon)
         Spatial resolution: 1000 m (1 km)
         Temporal resolution: Monthly mean of 8-day QA-masked composites
@@ -36,8 +36,8 @@ class MODISLSTPreprocessor(BasePreProcessor):
     DN_MIN = 7500.0
     DN_MAX = 65535.0
 
-    EXPECTED_BANDS = ("LST_Day_1km", "LST_Night_1km")
-    OUTPUT_VARS = ("lst_day", "lst_night")
+    EXPECTED_BANDS = ("LST_Day_1km",)
+    OUTPUT_VARS = ("lst_day",)
 
     def __init__(
         self,
@@ -58,24 +58,31 @@ class MODISLSTPreprocessor(BasePreProcessor):
     ) -> xr.Dataset:
         """
         Standardize an individual monthly MODIS LST dataset into named
-        `lst_day` and `lst_night` variables on (time, lat, lon) without
-        applying any unofficial value clipping or heuristic sanity masks.
+        `lst_day` variable on (time, lat, lon).
         """
         ds = BasePreProcessor.standardize_coordinates(ds)
 
         data_vars = [v for v in ds.data_vars if v != "spatial_ref"]
         raw_bands = {}
 
-        # Case 1: Multi-band DataArray (band, lat, lon) from rioxarray GeoTIFF conversion
+        # Case 1: Banded DataArray (band, lat, lon) from rioxarray GeoTIFF conversion
         if len(data_vars) == 1 and "band" in ds[data_vars[0]].dims:
             da_multi = ds[data_vars[0]]
-            band_names = da_multi.attrs.get("long_name")
-            if band_names is None:
-                raise ValueError(
-                    "Multi-band MODIS LST variable lacks 'long_name' band metadata."
-                )
-            band_names = list(band_names)
             band_ids = da_multi["band"].values
+            band_names = da_multi.attrs.get("long_name")
+
+            if band_names is None:
+                if len(band_ids) == len(cls.EXPECTED_BANDS):
+                    band_names = list(cls.EXPECTED_BANDS)
+                else:
+                    raise ValueError(
+                        "Multi-band MODIS LST variable lacks 'long_name' band metadata."
+                    )
+            elif isinstance(band_names, str):
+                band_names = [band_names]
+            else:
+                band_names = list(band_names)
+
             if len(band_names) != len(band_ids):
                 raise ValueError(
                     "Band name count does not match band coordinate length."
@@ -103,7 +110,6 @@ class MODISLSTPreprocessor(BasePreProcessor):
 
         band_map = {
             "LST_Day_1km": ("lst_day", "MODIS Daytime Land Surface Temperature"),
-            "LST_Night_1km": ("lst_night", "MODIS Nighttime Land Surface Temperature"),
         }
 
         out_vars = {}
@@ -114,13 +120,9 @@ class MODISLSTPreprocessor(BasePreProcessor):
                     f"Band '{src_band}' must have (lat, lon) dims. Found: {da.dims}"
                 )
 
-            # Convert unscaled DN (7500..65535; 0 = official fill) or pre-scaled Kelvin to degrees Celsius
-            valid_vals = da.values[np.isfinite(da.values)]
-            if valid_vals.size > 0 and np.nanmax(valid_vals) > 1000.0:
-                da = da.where((da >= cls.DN_MIN) & (da <= cls.DN_MAX))
-                da = da * cls.SCALE_FACTOR + cls.KELVIN_TO_CELSIUS
-            elif valid_vals.size > 0 and np.nanmax(valid_vals) > 150.0:
-                da = da + cls.KELVIN_TO_CELSIUS
+            # Convert unscaled DN (7500..65535; 0 = official fill) to degrees Celsius
+            da = da.where((da >= cls.DN_MIN) & (da <= cls.DN_MAX))
+            da = da * cls.SCALE_FACTOR + cls.KELVIN_TO_CELSIUS
 
             da = da.astype("float32").expand_dims(time=[timestamp])
             da.attrs = {
@@ -144,7 +146,7 @@ class MODISLSTPreprocessor(BasePreProcessor):
         netcdf_filepath: Path,
         reference_grid: Optional[xr.Dataset] = None,
         subset_str: Optional[str] = "kenya",
-        regrid_method: Optional[str] = "bilinear",
+        regrid_method: Optional[str] = "conservative_normed",
     ) -> Path:
         """Preprocess one monthly MODIS LST NetCDF file."""
         print(f"Starting work on {netcdf_filepath.name}")
@@ -164,7 +166,7 @@ class MODISLSTPreprocessor(BasePreProcessor):
             ds = self.regrid(
                 ds,
                 reference_grid,
-                method=regrid_method or "bilinear",
+                method=regrid_method or "conservative_normed",
             )
             ds.load()
 
@@ -237,7 +239,7 @@ class MODISLSTPreprocessor(BasePreProcessor):
         self,
         regrid: Optional[Path] = None,
         subset_str: Optional[str] = "kenya",
-        regrid_method: Optional[str] = "bilinear",
+        regrid_method: Optional[str] = "conservative_normed",
         n_processes: int = 1,
         cleanup: bool = False,
     ) -> Path:

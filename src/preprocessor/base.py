@@ -153,12 +153,49 @@ class BasePreProcessor:
 
         return f"{filename_stem}.nc"
 
+    @staticmethod
+    def _add_cell_bounds(ds: xr.Dataset) -> xr.Dataset:
+        """
+        Attach 1D cell corner bounds (`lat_b`, `lon_b` of length N+1) required
+        by xESMF conservative remapping (`conservative` / `conservative_normed`).
+        Handles both ascending and descending rectilinear grids.
+        """
+        if "lat_b" in ds.coords and "lon_b" in ds.coords:
+            return ds
+
+        lat = np.asarray(ds["lat"].values, dtype=np.float64)
+        lon = np.asarray(ds["lon"].values, dtype=np.float64)
+
+        if lat.ndim != 1 or lon.ndim != 1 or lat.size < 2 or lon.size < 2:
+            raise ValueError(
+                "Conservative regridding requires 1D 'lat' and 'lon' coordinates "
+                "with at least 2 grid points each."
+            )
+
+        lat_b = np.concatenate([
+            [lat[0] - 0.5 * (lat[1] - lat[0])],
+            0.5 * (lat[:-1] + lat[1:]),
+            [lat[-1] + 0.5 * (lat[-1] - lat[-2])],
+        ])
+        lat_b = np.clip(lat_b, -90.0, 90.0)
+
+        lon_b = np.concatenate([
+            [lon[0] - 0.5 * (lon[1] - lon[0])],
+            0.5 * (lon[:-1] + lon[1:]),
+            [lon[-1] + 0.5 * (lon[-1] - lon[-2])],
+        ])
+
+        return ds.assign_coords(
+            lat_b=("lat_b", lat_b),
+            lon_b=("lon_b", lon_b),
+        )
 
     def regrid(
         self,
         ds: xr.Dataset,
         reference_ds: xr.Dataset,
-        method: str = None,
+        method: str = 'conservative_normed',
+        na_thres: float = 0.5,
         reuse_weights: bool = True,
         clean: bool = False,
     ) -> xr.Dataset:
@@ -180,12 +217,12 @@ class BasePreProcessor:
                 "and rioxarray."
             ) from exc
 
-        ds = self.standardize_coordinates(ds)
-        reference_ds = self.standardize_coordinates(reference_ds)
+        method = str(method).strip()
 
         regridding_methods = [
             "bilinear",
             "conservative",
+            "conservative_normed",
             "nearest_s2d",
             "nearest_d2s",
             "patch",
@@ -197,20 +234,25 @@ class BasePreProcessor:
                 f"Choose from {regridding_methods}"
             )
 
-        # Create source and destination grids
-        ds_in = xr.Dataset(
-            coords={
-                "lat": ds["lat"],
-                "lon": ds["lon"],
-            }
-        )
+        ds = self.standardize_coordinates(ds)
+        reference_ds = self.standardize_coordinates(reference_ds)
 
-        ds_out = xr.Dataset(
-            coords={
-                "lat": reference_ds["lat"],
-                "lon": reference_ds["lon"],
-            }
-        )
+        is_conservative = method in ("conservative", "conservative_normed")
+        if is_conservative:
+            ds = self._add_cell_bounds(ds)
+            reference_ds = self._add_cell_bounds(reference_ds)
+
+        # Create source and destination grids (including cell bounds for conservative methods)
+        in_coords = {"lat": ds["lat"], "lon": ds["lon"]}
+        out_coords = {"lat": reference_ds["lat"], "lon": reference_ds["lon"]}
+        if is_conservative:
+            in_coords["lat_b"] = ds["lat_b"]
+            in_coords["lon_b"] = ds["lon_b"]
+            out_coords["lat_b"] = reference_ds["lat_b"]
+            out_coords["lon_b"] = reference_ds["lon_b"]
+
+        ds_in = xr.Dataset(coords=in_coords)
+        ds_out = xr.Dataset(coords=out_coords)
 
         # Build a weight filename using the actual grid coordinates
         grid_hash = hashlib.sha256()
@@ -256,7 +298,12 @@ class BasePreProcessor:
 
                 print(f"- Regridding variable: {var}")
 
-                output_dict[var] = regridder(ds[var], skipna=True)
+                if is_conservative:
+                    output_dict[var] = regridder(
+                        ds[var], skipna=True, na_thres=na_thres
+                    )
+                else:
+                    output_dict[var] = regridder(ds[var], skipna=True)
 
                 output_dict[var].attrs = ds[var].attrs.copy()
                 output_dict[var].attrs["regrid_method"] = method

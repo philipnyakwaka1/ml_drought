@@ -98,7 +98,7 @@ class CHIRPSPreprocessor(BasePreProcessor):
         netcdf_filepath: Path,
         subset_str: Optional[str] = "kenya",
         regrid: Optional[xr.Dataset] = None,
-        regrid_method: str = 'bilinear',
+        regrid_method: str = 'conservative_normed',
     ) -> Path:
         """
         Preprocess one monthly CHIRPS NetCDF file.
@@ -142,7 +142,7 @@ class CHIRPSPreprocessor(BasePreProcessor):
         self,
         subset_str: Optional[str] = "kenya",
         regrid: Optional[Path] = None,
-        regrid_method: str = 'bilinear',
+        regrid_method: str = 'conservative_normed',
         n_processes: int = 1,
         cleanup: bool = False,
     ) -> Path:
@@ -158,7 +158,7 @@ class CHIRPSPreprocessor(BasePreProcessor):
             Reference NetCDF grid. If None, no regridding occurs.
 
         regrid_method : str
-            xESMF regridding method. Default is 'bilinear'.
+            xESMF regridding method. Default is 'conservative_normed'.
 
         n_processes : int
             Number of multiprocessing workers.

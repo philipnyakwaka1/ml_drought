@@ -109,7 +109,7 @@ def preprocess(
             lambda p: p.preprocess(
                 subset_str=subset_str,
                 regrid=regrid,
-                regrid_method="bilinear" if regrid else None,
+                regrid_method="conservative_normed" if regrid else None,
                 n_processes=n_workers,
                 cleanup=False,
             ),
@@ -119,7 +119,7 @@ def preprocess(
             lambda p: p.preprocess(
                 subset_str=subset_str,
                 regrid=regrid,
-                regrid_method="bilinear" if regrid else None,
+                regrid_method="conservative_normed" if regrid else None,
                 rolling_window=3,
                 reference_period=("2002", "2019"),
                 cleanup=False,
@@ -130,7 +130,7 @@ def preprocess(
             lambda p: p.preprocess(
                 subset_str=subset_str,
                 regrid=regrid,
-                regrid_method="bilinear" if regrid else None,
+                regrid_method="conservative_normed" if regrid else None,
                 n_processes=1,
                 cleanup=False,
             ),
@@ -140,7 +140,7 @@ def preprocess(
             lambda p: p.preprocess(
                 subset_str=subset_str,
                 regrid=regrid,
-                regrid_method="bilinear" if regrid else None,
+                regrid_method="conservative_normed" if regrid else None,
                 n_processes=1,
                 cleanup=False,
             ),
@@ -150,7 +150,7 @@ def preprocess(
             lambda p: p.preprocess(
                 subset_str=subset_str,
                 regrid=regrid,
-                regrid_method="bilinear" if regrid else None,
+                regrid_method="conservative_normed" if regrid else None,
                 clean_weights=False,
             ),
         ),
@@ -159,7 +159,7 @@ def preprocess(
             lambda p: p.preprocess(
                 subset_str=subset_str,
                 regrid=regrid,
-                regrid_method="bilinear" if regrid else None,
+                regrid_method="conservative_normed" if regrid else None,
                 n_processes=n_workers,
                 cleanup=False,
             ),
