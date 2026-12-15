@@ -29,7 +29,7 @@ DATASETS = (
 )
 REGRID_REQUIRED_DATASETS = {"modis_ndvi", "modis_pet", "modis_lst"}
 
-TASKS = ("preprocess")
+TASKS = ("preprocess", "engineer", "train", "evaluate")
 
 
 def _available_cpus() -> int:
