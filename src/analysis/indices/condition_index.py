@@ -122,7 +122,7 @@ class ConditionIndex:
 
         # Mask out near-zero climatological ranges (< 0.05) as NaN so unstable
         # pixels are excluded from VCI, VCI3M, and downstream model samples.
-        # denominator = denominator.where(denominator >= 0.05)
+        denominator = denominator.where(denominator >= 0.05)
 
         # Calculate the condition index.
         result = (
