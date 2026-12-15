@@ -9,7 +9,7 @@ from ..analysis.indices.condition_index import ConditionIndex
 
 class MODISNDVIPreprocessor(BasePreProcessor):
     """
-    Preprocess monthly MODIS MOD13Q1 NDVI data exported from GEE.
+    Preprocess monthly MODIS MOD13Q1 & MYD13Q1 NDVI data exported from GEE.
 
     Expected input filenames:
         ndvi_modis_kenya_201001.nc
@@ -142,7 +142,6 @@ class MODISNDVIPreprocessor(BasePreProcessor):
         """
         Preprocess one monthly MODIS NDVI NetCDF file.
 
-        Regridding is mandatory.
         """
 
         print(f"Starting work on {netcdf_filepath.name}")
@@ -178,7 +177,7 @@ class MODISNDVIPreprocessor(BasePreProcessor):
         da.attrs = {
             "long_name": "Normalized Difference Vegetation Index",
             "units": "1",
-            "source": "MODIS/061/MOD13Q1",
+            "source": "MODIS/061/MOD13Q1 and MODIS/061/MYD13Q1",
             "scale_factor_applied": self.SCALE_FACTOR,
             "temporal_aggregation": "Monthly mean",
             "spatial_resolution": "250 m",
@@ -194,11 +193,12 @@ class MODISNDVIPreprocessor(BasePreProcessor):
             )
 
         # Regrid to the reference grid.
-        ds = self.regrid(
-            ds,
-            reference_grid,
-            method=regrid_method,
-        )
+        if reference_grid is not None:
+            ds = self.regrid(
+                ds,
+                reference_grid,
+                method=regrid_method,
+            )
 
         ds.load()
 

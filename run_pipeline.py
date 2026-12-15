@@ -27,9 +27,9 @@ DATASETS = (
     "era5_land_slt",
     "soilgrids",
 )
-REGRID_REQUIRED_DATASETS = {"modis_ndvi", "modis_pet"}
+REGRID_REQUIRED_DATASETS = {"modis_ndvi", "modis_pet", "modis_lst"}
 
-TASKS = ("preprocess", "engineer", "ealstm", "analysis")
+TASKS = ("preprocess")
 
 
 def _available_cpus() -> int:
@@ -43,7 +43,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Parse and validate positional CLI arguments."""
     parser = argparse.ArgumentParser(
         usage="python run_pipeline.py <data_folder> <task> [dataset_name] [regrid]",
-        description="Run preprocessing, feature engineering, EA-LSTM training, or analysis.",
+        description="Run preprocessing",
     )
     parser.add_argument(
         "data_folder",
@@ -110,8 +110,6 @@ def preprocess(
                 subset_str=subset_str,
                 regrid=regrid,
                 regrid_method="bilinear" if regrid else None,
-                rolling_window=3,
-                reference_period=("2002", "2019"),
                 n_processes=n_workers,
                 cleanup=False,
             ),

@@ -3,7 +3,7 @@ import xarray as xr
 
 class ConditionIndex:
     """
-    Vegetation Condition Index and Rainfall Condition Index.
+    Vegetation Condition Index.
 
     The monthly climatological minimum and maximum are calculated
     independently for each spatial pixel using a reference period.
@@ -122,7 +122,7 @@ class ConditionIndex:
 
         # Mask out near-zero climatological ranges (< 0.05) as NaN so unstable
         # pixels are excluded from VCI, VCI3M, and downstream model samples.
-        denominator = denominator.where(denominator >= 0.05)
+        # denominator = denominator.where(denominator >= 0.05)
 
         # Calculate the condition index.
         result = (
@@ -130,6 +130,11 @@ class ConditionIndex:
             * (da - sameshape_monmin)
             / denominator
         )
+
+        # Mask values outside the accepted VCI range.
+        # result = result.where(
+        #     (result >= -100) & (result <= 200)
+        # )
 
         result.name = f"{da.name or 'variable'}_{ConditionIndex.name}"
 
