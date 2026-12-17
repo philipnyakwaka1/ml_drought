@@ -45,3 +45,4 @@ Dropout (0.25) applied to both the recurrent layer, and the final hidden represe
 Dense features == '' (ReLu to introduce non-linearity. The model is performing regression: predicting one VCI or VCI3M value for each pixel sample.)
 Hidden size == '' (Does the initialization differ when bidirectional = True?)
 Number of layers == ''
+Adam optimizer, lr = 0.001, huberloss function
