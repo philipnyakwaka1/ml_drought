@@ -6,14 +6,15 @@ VCI targets (`modis_VCI` & `modis_VCI3M`).
 
 Matches the refactored `engineer.py`, `dataloader.py`, and `lstm.py`:
 - Supports `modis_VCI3M` and `modis_VCI` only (mandatory validation split setup)
-- Computes side-by-side RMSE variants (Pooled, Per-Pixel Mean/Median,
-  Per-Month Mean, and Spatial-Mean Time Series) alongside MAE, NSE, EVS,
-  Pearson r, and Bias at both Global and County levels
+- Preserves the previous county-level monthly spatial-mean time-series metrics
+  (`RMSE_Spatial_Mean_TS`, `MAE_Spatial_Mean_TS`, `Bias_Spatial_Mean_TS`,
+  `NSE_Spatial_Mean_TS` [= R²], `EVS_Spatial_Mean_TS`, `r_Spatial_Mean_TS`)
+  alongside Pooled, Per-Pixel Mean/Median, and Per-Month Mean aggregations
+- Adds side-by-side NSE, MAE, EVS, Bias, and Pearson r at Global and County levels
 - Produces NDMA 5-tier drought classification metrics (Precision/Recall/F1 and
   confusion matrix)
-- Saves publication-ready diagnostics (scatter, RMSE comparison, pixel error
-  CDF, county time series, confusion matrix, 2D pixel metrics NetCDF) and
-  cuDNN-safe SHAP dynamic feature attribution
+- Saves all diagnostic plots to Drive and optionally displays them inline in
+  Colab via `show_plots=True` (plus cuDNN-safe SHAP dynamic feature attribution)
 """
 
 from contextlib import nullcontext
@@ -98,8 +99,16 @@ def classify_ndma_vci(vci: np.ndarray) -> np.ndarray:
     return classes
 
 
+def _finalize_figure(fig: plt.Figure, save_path: Path, show_plots: bool) -> None:
+    """Save figure before optional inline rendering in Colab, then close."""
+    fig.savefig(save_path, dpi=220, bbox_inches="tight")
+    if show_plots:
+        plt.show()
+    plt.close(fig)
+
+
 def _safe_1d_metrics(obs: np.ndarray, pred: np.ndarray) -> Dict[str, float]:
-    """Compute RMSE, MAE, Bias, NSE (= R²), EVS, and Pearson r on paired 1D finite arrays."""
+    """Compute RMSE, MAE, Bias (pred - obs), NSE (= R²), EVS, and Pearson r."""
     valid = np.isfinite(obs) & np.isfinite(pred)
     y = obs[valid].astype(np.float64)
     yhat = pred[valid].astype(np.float64)
@@ -110,6 +119,8 @@ def _safe_1d_metrics(obs: np.ndarray, pred: np.ndarray) -> Dict[str, float]:
             "RMSE": np.nan,
             "MAE": np.nan,
             "Bias": np.nan,
+            "Obs_Mean": np.nan,
+            "Pred_Mean": np.nan,
             "NSE": np.nan,
             "EVS": np.nan,
             "r": np.nan,
@@ -120,9 +131,11 @@ def _safe_1d_metrics(obs: np.ndarray, pred: np.ndarray) -> Dict[str, float]:
     rmse = float(np.sqrt(mean_squared_error(y, yhat)))
     mae = float(mean_absolute_error(y, yhat))
     bias = float(np.mean(err))
+    obs_mean = float(np.mean(y))
+    pred_mean = float(np.mean(yhat))
 
     if n >= 2 and float(np.var(y)) > _VAR_EPS:
-        # Standard NSE with respect to the evaluation sample mean is identical to R²
+        # Standard NSE relative to the evaluation sample mean equals R²
         nse = float(r2_score(y, yhat))
         evs = float(explained_variance_score(y, yhat))
     else:
@@ -138,6 +151,8 @@ def _safe_1d_metrics(obs: np.ndarray, pred: np.ndarray) -> Dict[str, float]:
         "RMSE": rmse,
         "MAE": mae,
         "Bias": bias,
+        "Obs_Mean": obs_mean,
+        "Pred_Mean": pred_mean,
         "NSE": nse,
         "EVS": evs,
         "r": r,
@@ -219,7 +234,8 @@ def compute_metric_suite(
                              (Lees et al., 2022 Table 2 / Fig. 4 & Fig. 6 style)
       3. `pixel_median`    : Median across pixels of each pixel's temporal metrics
       4. `time_mean`       : Mean across months of each month's spatial metrics
-      5. `spatial_mean_ts` : Metrics on the domain/county spatially averaged time series
+      5. `spatial_mean_ts` : Metrics on monthly spatially averaged obs vs pred
+                             (exact match to the previous `evaluation_vci.py` county formula)
 
     Returns `(summary_by_mode, per_pixel_arrays, per_month_arrays)`.
     """
@@ -547,6 +563,7 @@ class ModelEvaluator:
         model: nn.Module,
         split: str = "test",
         save_predictions: bool = True,
+        show_plots: bool = False,
     ) -> Dict[str, Any]:
         model.eval()
         out_dir = self._get_out_dir(split)
@@ -638,7 +655,7 @@ class ModelEvaluator:
             ("pixel_mean", "Per-Pixel Mean (Lees et al. style)"),
             ("pixel_median", "Per-Pixel Median"),
             ("time_mean", "Per-Month Mean"),
-            ("spatial_mean_ts", "Spatial-Mean Time Series"),
+            ("spatial_mean_ts", "Spatial-Mean Time Series (Old county style)"),
         ]
         global_rows = []
         for key, display in agg_labels:
@@ -675,14 +692,14 @@ class ModelEvaluator:
         print(
             f"NDMA Classification -> Exact Acc: {exact_acc:.1f}% | "
             f"Within +/-1 Class: {within_one_acc:.1f}%\n"
-            f"(Note: standard NSE equals R² with respect to each subset's observed mean; "
-            f"EVS - NSE measures squared mean-bias penalty.)"
+            f"(Note: standard NSE equals R² relative to each subset's observed mean; "
+            f"EVS - NSE measures squared mean-bias penalty; Bias = pred - obs.)"
         )
 
         class_metrics_df = self._evaluate_drought_classes(obs_cls, pred_cls, out_dir)
-        self._plot_confusion_matrix(obs_cls, pred_cls, exact_acc, within_one_acc, out_dir)
-        self._plot_scatter(obs_vec, pred_vec, global_summary, out_dir)
-        self._plot_pixel_cdf(px_arrays, global_summary, out_dir)
+        self._plot_confusion_matrix(obs_cls, pred_cls, exact_acc, within_one_acc, out_dir, show_plots)
+        self._plot_scatter(obs_vec, pred_vec, global_summary, out_dir, show_plots)
+        self._plot_pixel_cdf(px_arrays, global_summary, out_dir, show_plots)
 
         pixel_metrics_ds = xr.Dataset(
             {
@@ -706,7 +723,7 @@ class ModelEvaluator:
         pixel_metrics_ds.to_netcdf(out_dir / "pixel_metrics.nc")
 
         # ------------------------------------------------------------------
-        # 2. County-Level Multi-Aggregation Metrics & Time Series
+        # 2. County-Level Metrics (Old Spatial-Mean TS + All New Variants)
         # ------------------------------------------------------------------
         county_metrics_df, county_df = self.evaluate_counties(
             obs_grid_3d=obs_grid_3d,
@@ -715,9 +732,10 @@ class ModelEvaluator:
             county_masks_2d=county_masks_2d,
             target_counties=active_counties,
             out_dir=out_dir,
+            show_plots=show_plots,
         )
 
-        self._plot_rmse_comparison(global_summary, county_metrics_df, out_dir)
+        self._plot_rmse_comparison(global_summary, county_metrics_df, out_dir, show_plots)
 
         obs_da = xr.DataArray(
             obs_grid_3d,
@@ -735,6 +753,8 @@ class ModelEvaluator:
             xr.Dataset({"obs": obs_da, "pred": pred_da}).to_netcdf(
                 out_dir / "eval_predictions.nc"
             )
+
+        print(f"Saved evaluation outputs & figures -> {out_dir}")
 
         pooled = global_summary["pooled"]
         return {
@@ -775,6 +795,7 @@ class ModelEvaluator:
             "pixel_metrics": pixel_metrics_ds,
             "obs_grid": obs_da,
             "pred_grid": pred_da,
+            "analysis_dir": out_dir,
         }
 
     def evaluate_counties(
@@ -785,6 +806,7 @@ class ModelEvaluator:
         county_masks_2d: Dict[str, np.ndarray],
         target_counties: List[str],
         out_dir: Path,
+        show_plots: bool = False,
     ) -> Tuple[pd.DataFrame, pd.DataFrame]:
         counties = [c for c in target_counties if c in county_masks_2d]
         if not counties:
@@ -827,25 +849,36 @@ class ModelEvaluator:
                 "Avg_Pixels": round(float(n_px_per_month[active_months].mean()), 1),
                 "Months": int(active_months.sum()),
                 "Pixel_Months": int(p["N"]),
-                "RMSE_Pooled": round(p["RMSE"], 3),
+                # Period-mean obs/pred across monthly county averages (pred - obs = Bias_Spatial_Mean_TS)
+                "Obs_Mean_TS": round(sts["Obs_Mean"], 3),
+                "Pred_Mean_TS": round(sts["Pred_Mean"], 3),
+                # --- RMSE variants side by side ---
+                "RMSE_Spatial_Mean_TS": round(sts["RMSE"], 3),
                 "RMSE_Pixel_Mean": round(pm["RMSE"], 3),
                 "RMSE_Pixel_Median": round(pmd["RMSE"], 3),
                 "RMSE_Time_Mean": round(tm["RMSE"], 3),
-                "RMSE_Spatial_Mean_TS": round(sts["RMSE"], 3),
-                "MAE_Pooled": round(p["MAE"], 3),
-                "MAE_Pixel_Mean": round(pm["MAE"], 3),
+                "RMSE_Pooled": round(p["RMSE"], 3),
+                # --- MAE variants ---
                 "MAE_Spatial_Mean_TS": round(sts["MAE"], 3),
+                "MAE_Pixel_Mean": round(pm["MAE"], 3),
+                "MAE_Pooled": round(p["MAE"], 3),
+                # --- Bias variants (pred - obs) ---
+                "Bias_Spatial_Mean_TS": round(sts["Bias"], 3),
+                "Bias_Pixel_Mean": round(pm["Bias"], 3),
                 "Bias_Pooled": round(p["Bias"], 3),
-                "NSE_Pooled": round(p["NSE"], 3),
+                # --- NSE (= R²) variants ---
+                "NSE_Spatial_Mean_TS": round(sts["NSE"], 3),
                 "NSE_Pixel_Mean": round(pm["NSE"], 3),
                 "NSE_Pixel_Median": round(pmd["NSE"], 3),
-                "NSE_Spatial_Mean_TS": round(sts["NSE"], 3),
-                "EVS_Pooled": round(p["EVS"], 3),
-                "EVS_Pixel_Mean": round(pm["EVS"], 3),
+                "NSE_Pooled": round(p["NSE"], 3),
+                # --- EVS variants ---
                 "EVS_Spatial_Mean_TS": round(sts["EVS"], 3),
-                "r_Pooled": round(p["r"], 3),
-                "r_Pixel_Mean": round(pm["r"], 3),
+                "EVS_Pixel_Mean": round(pm["EVS"], 3),
+                "EVS_Pooled": round(p["EVS"], 3),
+                # --- Pearson r variants ---
                 "r_Spatial_Mean_TS": round(sts["r"], 3),
+                "r_Pixel_Mean": round(pm["r"], 3),
+                "r_Pooled": round(p["r"], 3),
             })
 
         county_df = pd.DataFrame(ts_records)
@@ -857,35 +890,74 @@ class ModelEvaluator:
         county_df.to_csv(out_dir / "county_timeseries.csv", index=False)
         metrics_df.to_csv(out_dir / "county_metrics.csv", index=False)
 
-        display_cols = [
+        # Table 1: Exact previous `evaluation_vci.py` county formula (monthly spatial-mean TS)
+        legacy_cols = [
             "County",
             "Zone",
-            "RMSE_Pooled",
-            "RMSE_Pixel_Mean",
             "RMSE_Spatial_Mean_TS",
+            "MAE_Spatial_Mean_TS",
+            "Bias_Spatial_Mean_TS",
+            "NSE_Spatial_Mean_TS",
+            "EVS_Spatial_Mean_TS",
+            "r_Spatial_Mean_TS",
+            "Obs_Mean_TS",
+            "Pred_Mean_TS",
+            "Avg_Pixels",
+            "Months",
+        ]
+        legacy_df = metrics_df[legacy_cols].rename(columns={
+            "RMSE_Spatial_Mean_TS": "RMSE",
+            "MAE_Spatial_Mean_TS": "MAE",
+            "Bias_Spatial_Mean_TS": "Bias",
+            "NSE_Spatial_Mean_TS": "R2_NSE",
+            "EVS_Spatial_Mean_TS": "EVS",
+            "r_Spatial_Mean_TS": "r",
+            "Obs_Mean_TS": "Obs_Mean",
+            "Pred_Mean_TS": "Pred_Mean",
+        })
+        legacy_df.to_csv(out_dir / "county_metrics_legacy_ts.csv", index=False)
+
+        print(
+            f"\n=== [{self.model_type.upper()} - {self.vci_short_name} (Lead {self.forecast_horizon}m)] "
+            f"County Metrics — Monthly Spatial-Mean TS (Exact Match to Previous VCI Script) ==="
+        )
+        print(legacy_df.to_string(index=False))
+
+        # Table 2: Side-by-side comparison across county aggregation methods
+        compare_cols = [
+            "County",
+            "Zone",
+            "RMSE_Spatial_Mean_TS",
+            "RMSE_Pixel_Mean",
+            "RMSE_Pixel_Median",
+            "RMSE_Pooled",
             "MAE_Pooled",
             "NSE_Pooled",
             "EVS_Pooled",
-            "NSE_Spatial_Mean_TS",
-            "EVS_Spatial_Mean_TS",
             "r_Pooled",
         ]
         print(
             f"\n=== [{self.model_type.upper()} - {self.vci_short_name} (Lead {self.forecast_horizon}m)] "
-            f"County-Level Performance (Full variants in county_metrics.csv) ==="
+            f"County Metrics — Aggregation Comparison (All variants in county_metrics.csv) ==="
         )
-        print(metrics_df[display_cols].to_string(index=False))
+        print(metrics_df[compare_cols].to_string(index=False))
 
         w = metrics_df["Pixel_Months"].to_numpy(dtype=np.float64)
         w = w / w.sum()
         print(
-            f"\nCounty Avg RMSE_Pooled -> Unweighted: {metrics_df['RMSE_Pooled'].mean():.3f} | "
-            f"Pixel-Weighted: {np.sum(w * metrics_df['RMSE_Pooled'].to_numpy()):.3f} | "
+            f"\nCounty Unweighted Mean RMSE -> "
+            f"Spatial-Mean TS: {metrics_df['RMSE_Spatial_Mean_TS'].mean():.3f} | "
+            f"Pixel Mean: {metrics_df['RMSE_Pixel_Mean'].mean():.3f} | "
+            f"Pooled: {metrics_df['RMSE_Pooled'].mean():.3f}"
+        )
+        print(
+            f"County RMSE_Pooled -> "
+            f"Pixel-Weighted Mean: {np.sum(w * metrics_df['RMSE_Pooled'].to_numpy()):.3f} | "
             f"Exact Pooled Across Counties: "
             f"{np.sqrt(np.sum(w * (metrics_df['RMSE_Pooled'].to_numpy() ** 2))):.3f}\n"
         )
 
-        self._plot_county_timeseries(county_df, metrics_df, out_dir)
+        self._plot_county_timeseries(county_df, metrics_df, out_dir, show_plots)
         return metrics_df, county_df
 
     def compute_shap_ranking(
@@ -895,6 +967,7 @@ class ModelEvaluator:
         num_samples: int = 200,
         include_month_onehot: bool = False,
         split: str = "test",
+        show_plots: bool = False,
     ) -> pd.DataFrame:
         if shap is None:
             raise ImportError("Install `shap` (`pip install shap`) to run SHAP attribution.")
@@ -1020,20 +1093,23 @@ class ModelEvaluator:
                 color="#1F2937",
             )
         ax.set_xlim(0, max_val * 1.14)
-        plt.tight_layout()
-        plt.savefig(out_dir / "shap_importance_ranking.png", dpi=220, bbox_inches="tight")
-        plt.close(fig)
+        fig.tight_layout()
+        _finalize_figure(fig, out_dir / "shap_importance_ranking.png", show_plots)
         return df
 
     def _plot_county_timeseries(
-        self, county_df: pd.DataFrame, metrics_df: pd.DataFrame, out_dir: Path
+        self,
+        county_df: pd.DataFrame,
+        metrics_df: pd.DataFrame,
+        out_dir: Path,
+        show_plots: bool = False,
     ) -> None:
         counties = metrics_df["County"].tolist()
         n_c = len(counties)
         ncols = 2 if n_c > 1 else 1
         nrows = int(np.ceil(n_c / ncols))
         fig, axes = plt.subplots(
-            nrows, ncols, figsize=(15, 3.3 * nrows), dpi=200, sharex=True
+            nrows, ncols, figsize=(15, 3.6 * nrows), dpi=200, sharex=True
         )
         axes_flat = np.atleast_1d(axes).flatten()
 
@@ -1053,7 +1129,7 @@ class ModelEvaluator:
                 color="#111827",
                 linewidth=1.8,
                 marker="o",
-                markersize=3.0,
+                markersize=3.2,
                 label=f"Observed {self.target_display}",
             )
             ax.plot(
@@ -1063,14 +1139,15 @@ class ModelEvaluator:
                 linewidth=1.8,
                 linestyle="--",
                 marker="s",
-                markersize=2.8,
+                markersize=3.0,
                 label=f"{self.model_type.upper()} Forecast ({self.forecast_horizon}-mo)",
             )
             ax.set_title(
-                f"{cname} ({row_m['Zone']})  |  RMSE(TS/Px/Pool) = "
-                f"{row_m['RMSE_Spatial_Mean_TS']:.2f}/{row_m['RMSE_Pixel_Mean']:.2f}/{row_m['RMSE_Pooled']:.2f}  |  "
-                f"NSE(TS)={row_m['NSE_Spatial_Mean_TS']:.2f}, EVS(TS)={row_m['EVS_Spatial_Mean_TS']:.2f}",
-                fontsize=9.2,
+                f"{cname} ({row_m['Zone']})  |  RMSE = {row_m['RMSE_Spatial_Mean_TS']:.2f}  |  "
+                f"$R^2$/NSE = {row_m['NSE_Spatial_Mean_TS']:.3f}  |  EVS = {row_m['EVS_Spatial_Mean_TS']:.3f}\n"
+                f"(Pixel Mean RMSE = {row_m['RMSE_Pixel_Mean']:.2f} | "
+                f"Pooled RMSE = {row_m['RMSE_Pooled']:.2f} | Bias = {row_m['Bias_Spatial_Mean_TS']:+.2f})",
+                fontsize=9.1,
                 fontweight="bold",
             )
             ax.set_ylabel(self.target_display)
@@ -1078,31 +1155,37 @@ class ModelEvaluator:
             ax.xaxis.set_major_locator(mdates.MonthLocator(interval=4))
             ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
             if idx == 0:
-                ax.legend(loc="upper left", fontsize=8.0, frameon=True)
+                ax.legend(loc="upper left", fontsize=8.2, frameon=True)
 
         for extra_ax in axes_flat[n_c:]:
             extra_ax.set_visible(False)
 
         fig.suptitle(
             f"[{self.model_type.upper()} | {self.forecast_horizon}-Mo Lead] "
-            f"County-Averaged {self.target_display} Time Series",
+            f"Polygon-Aggregated County {self.target_display} Forecasts vs. Observations",
             fontsize=12.5,
             fontweight="bold",
-            y=1.005,
+            y=1.01,
         )
-        plt.tight_layout()
-        plt.savefig(out_dir / "county_timeseries.png", dpi=220, bbox_inches="tight")
-        plt.close(fig)
+        fig.tight_layout()
+        _finalize_figure(fig, out_dir / "county_timeseries.png", show_plots)
 
     def _plot_rmse_comparison(
         self,
         global_summary: Dict[str, Dict[str, float]],
         county_metrics_df: pd.DataFrame,
         out_dir: Path,
+        show_plots: bool = False,
     ) -> None:
         fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.2), dpi=220)
 
-        labels = ["Spatial-Mean\nTS", "Per-Pixel\nMedian", "Per-Pixel\nMean", "Per-Month\nMean", "Pooled\n(pixel-mo)"]
+        labels = [
+            "Spatial-Mean\nTS (Old)",
+            "Per-Pixel\nMedian",
+            "Per-Pixel\nMean",
+            "Per-Month\nMean",
+            "Pooled\n(pixel-mo)",
+        ]
         vals = [
             global_summary["spatial_mean_ts"]["RMSE"],
             global_summary["pixel_median"]["RMSE"],
@@ -1136,7 +1219,13 @@ class ModelEvaluator:
             h = 0.27
             axes[1].barh(y_pos + h, cdf["RMSE_Pooled"], height=h, color="#DC2626", label="Pooled")
             axes[1].barh(y_pos, cdf["RMSE_Pixel_Mean"], height=h, color="#2563EB", label="Per-Pixel Mean")
-            axes[1].barh(y_pos - h, cdf["RMSE_Spatial_Mean_TS"], height=h, color="#64748B", label="Spatial-Mean TS")
+            axes[1].barh(
+                y_pos - h,
+                cdf["RMSE_Spatial_Mean_TS"],
+                height=h,
+                color="#64748B",
+                label="Spatial-Mean TS (Old Script)",
+            )
             axes[1].set_yticks(y_pos)
             axes[1].set_yticklabels(cdf["County"], fontsize=8.5)
             axes[1].set_xlabel(f"RMSE ({self.target_display})")
@@ -1152,15 +1241,15 @@ class ModelEvaluator:
             fontsize=12,
             fontweight="bold",
         )
-        plt.tight_layout()
-        plt.savefig(out_dir / "rmse_comparison.png", dpi=220, bbox_inches="tight")
-        plt.close(fig)
+        fig.tight_layout()
+        _finalize_figure(fig, out_dir / "rmse_comparison.png", show_plots)
 
     def _plot_pixel_cdf(
         self,
         px_arrays: Dict[str, np.ndarray],
         global_summary: Dict[str, Dict[str, float]],
         out_dir: Path,
+        show_plots: bool = False,
     ) -> None:
         """Plot pixel-level CDFs of temporal RMSE and Pearson r (Lees et al., 2022 Fig. 4 style)."""
         fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.6), dpi=220)
@@ -1209,9 +1298,8 @@ class ModelEvaluator:
             fontsize=11.8,
             fontweight="bold",
         )
-        plt.tight_layout()
-        plt.savefig(out_dir / "pixel_error_cdf.png", dpi=220, bbox_inches="tight")
-        plt.close(fig)
+        fig.tight_layout()
+        _finalize_figure(fig, out_dir / "pixel_error_cdf.png", show_plots)
 
     def _plot_scatter(
         self,
@@ -1219,6 +1307,7 @@ class ModelEvaluator:
         pred: np.ndarray,
         global_summary: Dict[str, Dict[str, float]],
         out_dir: Path,
+        show_plots: bool = False,
     ) -> None:
         lo, hi = -10.0, 120.0
         in_bounds = (obs >= lo) & (obs <= hi) & (pred >= lo) & (pred <= hi)
@@ -1252,9 +1341,8 @@ class ModelEvaluator:
         )
         ax.legend(loc="upper left")
         ax.grid(True, linestyle=":", alpha=0.4)
-        plt.tight_layout()
-        plt.savefig(out_dir / "scatter_obs_pred.png", dpi=220, bbox_inches="tight")
-        plt.close(fig)
+        fig.tight_layout()
+        _finalize_figure(fig, out_dir / "scatter_obs_pred.png", show_plots)
 
     def _plot_confusion_matrix(
         self,
@@ -1263,6 +1351,7 @@ class ModelEvaluator:
         exact_acc: float,
         within_one_acc: float,
         out_dir: Path,
+        show_plots: bool = False,
     ) -> None:
         cm = (
             confusion_matrix(
@@ -1300,6 +1389,5 @@ class ModelEvaluator:
                     fontsize=8.5,
                 )
 
-        plt.tight_layout()
-        plt.savefig(out_dir / "confusion_matrix.png", dpi=220, bbox_inches="tight")
-        plt.close(fig)
+        fig.tight_layout()
+        _finalize_figure(fig, out_dir / "confusion_matrix.png", show_plots)
