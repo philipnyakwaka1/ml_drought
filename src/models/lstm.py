@@ -2,13 +2,11 @@
 src/models/lstm.py
 
 Modular PyTorch implementations of Vanilla LSTM and Bidirectional LSTM (BiLSTM)
-with a default 64-unit ReLU dense readout head, L2 regularization, full static
-feature inclusion/exclusion/omission, dynamic predictor subsetting, configurable
-teleconnection inputs, multi-horizon lead-time support, optional validation set
-omission (`val_years=None` or `[]` -> checkpoint/early-stop on Train RMSE;
-non-empty `val_years` -> checkpoint/early-stop on Val RMSE), dynamic experiment
-naming (supporting VCI, NDVI, and SPI targets), and optional NDMA drought
-class weighting (Lees et al., 2022).
+for VCI (`modis_VCI` & `modis_VCI3M`) drought forecasting with a default 64-unit
+ReLU dense readout head, L2 regularization, dynamic/static predictor subsetting,
+`nostat` support, configurable teleconnection inputs, multi-horizon lead-time
+support, mandatory validation checkpointing (Val RMSE), and optional NDMA 5-tier
+drought class weighting (Lees et al., 2022).
 """
 
 import json
@@ -22,7 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.engineer.engineer import build_experiment_name
+from src.engineer.engineer import ALLOWED_TARGETS, build_experiment_name
 from .dataloader import EALSTMDataLoader, normalize_teleconnection_vars
 
 
@@ -96,12 +94,6 @@ def _infer_target_from_name(name: str, default: str = "modis_VCI3M") -> str:
         return "modis_VCI3M"
     if low.endswith("vci"):
         return "modis_VCI"
-    if low.endswith("ndvi"):
-        return "ndvi"
-    if low.endswith("spi3m") or low.endswith("spi_3m"):
-        return "chirps_SPI3M"
-    if low.endswith("spi"):
-        return "chirps_SPI"
     return default
 
 
@@ -130,7 +122,6 @@ class StandardLSTMNetwork(nn.Module):
         self.rnn_dropout = rnn_dropout
         self.bidirectional = bidirectional
         self.use_static = bool(use_static and self.static_size > 0)
-
         self.dense_features: List[int] = (
             [64] if dense_features is None else list(dense_features)
         )
@@ -172,9 +163,14 @@ class StandardLSTMNetwork(nn.Module):
         else:
             x_in = x_d
 
-        out, _ = self.lstm(x_in)
-        last_hidden = self.dropout(out[:, -1, :])
-        return self.head(last_hidden)
+        _, (h_n, _) = self.lstm(x_in)
+        if self.bidirectional:
+            # Concatenate top-layer final forward state (0 -> L-1) and final backward state (L-1 -> 0)
+            summary = torch.cat([h_n[-2], h_n[-1]], dim=-1)
+        else:
+            summary = h_n[-1]
+
+        return self.head(self.dropout(summary))
 
 
 class VanillaLSTMNetwork(StandardLSTMNetwork):
@@ -230,7 +226,8 @@ class BiLSTMNetwork(StandardLSTMNetwork):
 class StandardRecurrentModel:
     """
     Modular trainer for Vanilla LSTM (`model_type="lstm"`) and Bidirectional LSTM
-    (`model_type="bilstm"`), supporting VCI, NDVI, and SPI targets.
+    (`model_type="bilstm"`) on `modis_VCI` and `modis_VCI3M` targets with
+    mandatory validation checkpointing on Val RMSE.
     """
 
     VALID_MODELS = ("lstm", "bilstm")
@@ -254,8 +251,7 @@ class StandardRecurrentModel:
         exclude_static_vars: Optional[Sequence[str]] = None,
         use_teleconnections: bool = False,
         teleconnection_vars: Optional[Sequence[str]] = None,
-        val_years: Optional[Sequence[int]] = None,
-        use_validation: Optional[bool] = None,
+        val_years: Union[int, Sequence[int]] = (2020, 2021, 2022),
         forecast_horizon: Optional[int] = None,
         pred_months: Optional[int] = None,
         target_variable: Optional[str] = None,
@@ -275,6 +271,14 @@ class StandardRecurrentModel:
                 f"Invalid model_type '{model_type}'. Choose from {self.VALID_MODELS}."
             )
 
+        if val_years is None:
+            raise ValueError("val_years is mandatory and must be non-empty.")
+        val_years_list = (
+            [int(val_years)] if isinstance(val_years, int) else [int(y) for y in val_years]
+        )
+        if not val_years_list:
+            raise ValueError("val_years is mandatory and must be non-empty.")
+
         self.data_path = Path(data_path)
         self.model_type = model_type
         self.bidirectional = model_type == "bilstm"
@@ -288,6 +292,7 @@ class StandardRecurrentModel:
         self.rnn_dropout = rnn_dropout
         self.learning_rate = learning_rate
         self.monthly_aggs = monthly_aggs
+        self.val_years: List[int] = val_years_list
 
         self.include_dynamic_vars = (
             list(include_dynamic_vars) if include_dynamic_vars is not None else None
@@ -303,16 +308,6 @@ class StandardRecurrentModel:
             list(exclude_static_vars) if exclude_static_vars is not None else None
         )
 
-        if use_validation is not None:
-            self.use_validation = bool(use_validation)
-            self.val_years: List[int] = [int(y) for y in val_years] if val_years is not None else []
-        elif val_years is not None:
-            self.val_years = [int(y) for y in val_years]
-            self.use_validation = len(self.val_years) > 0
-        else:
-            self.val_years = []
-            self.use_validation = False
-
         self.teleconnection_vars: List[str] = normalize_teleconnection_vars(
             use_teleconnections=use_teleconnections,
             teleconnection_vars=teleconnection_vars,
@@ -325,7 +320,7 @@ class StandardRecurrentModel:
             drought_class_weights=drought_class_weights,
         )
 
-        inferred_lb = (
+        self.pred_months = (
             int(pred_months)
             if pred_months is not None
             else (
@@ -334,7 +329,7 @@ class StandardRecurrentModel:
                 else 3
             )
         )
-        inferred_h = (
+        self.forecast_horizon = (
             int(forecast_horizon)
             if forecast_horizon is not None
             else (
@@ -343,7 +338,10 @@ class StandardRecurrentModel:
                 else 1
             )
         )
-        inferred_target = (
+        if self.forecast_horizon < 1:
+            raise ValueError(f"forecast_horizon must be >= 1, got {self.forecast_horizon}")
+
+        self.target_variable = (
             target_variable
             if target_variable is not None
             else (
@@ -352,10 +350,11 @@ class StandardRecurrentModel:
                 else "modis_VCI3M"
             )
         )
-
-        self.pred_months = inferred_lb
-        self.forecast_horizon = inferred_h
-        self.target_variable = inferred_target
+        if self.target_variable not in ALLOWED_TARGETS:
+            raise ValueError(
+                f"Unsupported target_variable '{self.target_variable}'. "
+                f"Choose from {list(ALLOWED_TARGETS)}."
+            )
 
         self.feature_experiment = (
             feature_experiment
@@ -366,7 +365,6 @@ class StandardRecurrentModel:
                 target_variable=self.target_variable,
                 pred_months=self.pred_months,
                 forecast_horizon=self.forecast_horizon,
-                use_validation=self.use_validation,
             )
         )
 
@@ -388,7 +386,6 @@ class StandardRecurrentModel:
                 teleconnection_vars=self.teleconnection_vars,
                 use_class_weights=self.use_class_weights,
                 drought_class_weights=self.drought_class_weights,
-                use_validation=self.use_validation,
             )
         )
 
@@ -398,9 +395,7 @@ class StandardRecurrentModel:
         self.teleconn_ref_period = tuple(teleconn_ref_period)
         self.device = torch.device(device)
 
-        self.model_dir = (
-            self.data_path / "models" / self.experiment / self.model_type
-        )
+        self.model_dir = self.data_path / "models" / self.experiment / self.model_type
         self.model_dir.mkdir(parents=True, exist_ok=True)
         self.model: Optional[StandardLSTMNetwork] = None
         self.best_rmse: float = float("inf")
@@ -460,9 +455,7 @@ class StandardRecurrentModel:
             "target_variable": self.target_variable,
             "pred_months": seq_len,
             "forecast_horizon": self.forecast_horizon,
-            "use_validation": self.use_validation,
             "val_years": self.val_years,
-            "checkpoint_metric": "val_rmse" if self.use_validation else "train_rmse",
             "dynamic_size": dyn_dim,
             "static_size": stat_dim,
             "hidden_size": self.hidden_size,
@@ -509,8 +502,8 @@ class StandardRecurrentModel:
             weight_decay=self.weight_decay,
         )
 
+    @staticmethod
     def _compute_loss(
-        self,
         pred: torch.Tensor,
         y: torch.Tensor,
         weight_tensor: Optional[torch.Tensor],
@@ -518,29 +511,22 @@ class StandardRecurrentModel:
         target_std: float,
     ) -> torch.Tensor:
         """
-        Compute Smooth L1 loss, optionally weighted by NDMA 5-tier drought severity
-        (for VCI targets) or McKee et al. (1993) drought severity (for SPI targets):
-          Class 0: Extreme (VCI < 10  or SPI <= -2.0)
-          Class 1: Severe  (VCI 10-20 or -2.0 < SPI <= -1.5)
-          Class 2: Moderate(VCI 21-34 or -1.5 < SPI <= -1.0)
-          Class 3: Normal  (VCI 35-50 or -1.0 < SPI < 1.0)
-          Class 4: Wet     (VCI >= 50 or SPI >= 1.0)
+        Compute Smooth L1 loss, optionally weighted by NDMA 5-tier VCI severity:
+          Class 0: Extreme  (VCI < 10)
+          Class 1: Severe   (10 <= VCI < 20)
+          Class 2: Moderate (20 <= VCI < 35)
+          Class 3: Normal   (35 <= VCI < 50)
+          Class 4: Wet      (VCI >= 50)
         """
         if weight_tensor is None:
             return F.smooth_l1_loss(pred, y)
 
         y_phys = y * target_std + target_mean
         cls_idx = torch.full(y_phys.shape, 4, dtype=torch.long, device=y.device)
-        if "spi" in self.target_variable.lower():
-            cls_idx[y_phys < 1.0] = 3
-            cls_idx[y_phys <= -1.0] = 2
-            cls_idx[y_phys <= -1.5] = 1
-            cls_idx[y_phys <= -2.0] = 0
-        else:
-            cls_idx[y_phys < 50.0] = 3
-            cls_idx[y_phys < 35.0] = 2
-            cls_idx[y_phys < 20.0] = 1
-            cls_idx[y_phys < 10.0] = 0
+        cls_idx[y_phys < 50.0] = 3
+        cls_idx[y_phys < 35.0] = 2
+        cls_idx[y_phys < 20.0] = 1
+        cls_idx[y_phys < 10.0] = 0
 
         sample_weights = weight_tensor[cls_idx]
         elem_loss = F.smooth_l1_loss(pred, y, reduction="none")
@@ -551,27 +537,9 @@ class StandardRecurrentModel:
         num_epochs: int = 100,
         patience: int = 10,
         batch_size: int = 256,
-        val_years: Optional[Sequence[int]] = None,
-        use_validation: Optional[bool] = None,
     ) -> StandardLSTMNetwork:
-        if use_validation is not None:
-            self.use_validation = bool(use_validation)
-            if val_years is not None:
-                self.val_years = [int(y) for y in val_years]
-        elif val_years is not None:
-            self.val_years = [int(y) for y in val_years]
-            self.use_validation = len(self.val_years) > 0
-
         train_loader = self._build_loader("train", batch_size=batch_size, shuffle=True)
-        val_loader: Optional[EALSTMDataLoader] = None
-        if self.use_validation:
-            val_dir = self.data_path / "features" / self.feature_experiment / "val"
-            if not val_dir.exists():
-                raise FileNotFoundError(
-                    f"Validation enabled (`val_years={self.val_years}`), but directory does not exist: {val_dir}. "
-                    "Pass `val_years=None` or `val_years=[]` to train and checkpoint on the training set."
-                )
-            val_loader = self._build_loader("val", batch_size=batch_size, shuffle=False)
+        val_loader = self._build_loader("val", batch_size=batch_size, shuffle=False)
 
         first_batch = next(train_loader.get_batches())
         if self.model is None:
@@ -581,12 +549,6 @@ class StandardRecurrentModel:
         target_mean = 0.0
         target_std = 1.0
         if self.use_class_weights:
-            t_low = self.target_variable.lower()
-            if "vci" not in t_low and "spi" not in t_low:
-                raise ValueError(
-                    f"use_class_weights=True is only supported for VCI or SPI targets, "
-                    f"got target_variable='{self.target_variable}'."
-                )
             if self.target_variable in train_loader.dynamic_norm:
                 target_mean = float(train_loader.dynamic_norm[self.target_variable]["mean"])
                 target_std = float(train_loader.dynamic_norm[self.target_variable]["std"])
@@ -607,17 +569,12 @@ class StandardRecurrentModel:
         weight_desc = (
             f"ON {self.drought_class_weights}" if self.use_class_weights else "OFF"
         )
-        val_desc = (
-            f"ON (years={self.val_years if self.val_years else 'from features/val'} | Checkpoint=Val RMSE)"
-            if self.use_validation
-            else "OFF (omitted | Checkpoint=Train RMSE)"
-        )
 
         print(
             f"Training {label} ({self.experiment}) on {self.device}\n"
             f"  Target: {self.target_variable} | Features: {self.feature_experiment} | "
             f"Lookback: {self.pred_months}m | Lead Horizon: {self.forecast_horizon}m\n"
-            f"  Validation: {val_desc}\n"
+            f"  Val Years: {self.val_years} (Checkpoint=Val RMSE)\n"
             f"  Active Dynamic Vars: {train_loader.active_dynamic_vars} | Teleconn: {self.teleconnection_vars}\n"
             f"  UseStatic={self.use_static} | Active Static Vars: {train_loader.active_static_vars}\n"
             f"  Drought Class Weighting: {weight_desc}\n"
@@ -652,61 +609,43 @@ class StandardRecurrentModel:
                 else float("nan")
             )
 
-            if self.use_validation and val_loader is not None:
-                self.model.eval()
-                val_losses = []
-                val_sq_err = 0.0
-                val_count = 0
-                with torch.no_grad():
-                    for x_d, x_s, _, y in val_loader.get_batches():
-                        pred = self.model(x_d, x_s)
-                        v_loss = self._compute_loss(
-                            pred, y, weight_tensor, target_mean, target_std
-                        )
-                        val_losses.append(v_loss.item())
-                        val_sq_err += F.mse_loss(pred, y, reduction="sum").item()
-                        val_count += int(y.numel())
+            self.model.eval()
+            val_losses = []
+            val_sq_err = 0.0
+            val_count = 0
+            with torch.no_grad():
+                for x_d, x_s, _, y in val_loader.get_batches():
+                    pred = self.model(x_d, x_s)
+                    v_loss = self._compute_loss(
+                        pred, y, weight_tensor, target_mean, target_std
+                    )
+                    val_losses.append(v_loss.item())
+                    val_sq_err += F.mse_loss(pred, y, reduction="sum").item()
+                    val_count += int(y.numel())
 
-                avg_val_loss = (
-                    float(np.mean(val_losses)) if val_losses else float("nan")
-                )
-                avg_val_rmse = (
-                    math.sqrt(val_sq_err / val_count)
-                    if val_count > 0
-                    else float("nan")
-                )
-                monitor_rmse = avg_val_rmse
-                monitor_name = "Val RMSE"
+            avg_val_loss = float(np.mean(val_losses)) if val_losses else float("nan")
+            avg_val_rmse = (
+                math.sqrt(val_sq_err / val_count) if val_count > 0 else float("nan")
+            )
 
-                print(
-                    f"Epoch {epoch:03d} | Train Smooth L1: {avg_train_loss:.4f} | "
-                    f"Train RMSE: {avg_train_rmse:.4f} | "
-                    f"Val Smooth L1: {avg_val_loss:.4f} | Val RMSE: {avg_val_rmse:.4f}"
-                )
-            else:
-                monitor_rmse = avg_train_rmse
-                monitor_name = "Train RMSE"
-                print(
-                    f"Epoch {epoch:03d} | Train Smooth L1: {avg_train_loss:.4f} | "
-                    f"Train RMSE: {avg_train_rmse:.4f}"
-                )
+            print(
+                f"Epoch {epoch:03d} | Train Smooth L1: {avg_train_loss:.4f} | "
+                f"Train RMSE: {avg_train_rmse:.4f} | "
+                f"Val Smooth L1: {avg_val_loss:.4f} | Val RMSE: {avg_val_rmse:.4f}"
+            )
 
-            if monitor_rmse < best_rmse:
-                best_rmse = monitor_rmse
+            if avg_val_rmse < best_rmse:
+                best_rmse = avg_val_rmse
                 self.best_rmse = best_rmse
                 epochs_no_improve = 0
-                torch.save(
-                    self.model.state_dict(), self.model_dir / "best_model.pt"
-                )
-                print(
-                    f"--> Saved best {label} weights ({monitor_name}: {best_rmse:.4f})"
-                )
+                torch.save(self.model.state_dict(), self.model_dir / "best_model.pt")
+                print(f"--> Saved best {label} weights (Val RMSE: {best_rmse:.4f})")
             else:
                 epochs_no_improve += 1
                 if epochs_no_improve >= patience:
                     print(
                         f"Early stopping triggered at epoch {epoch} "
-                        f"(no improvement in {monitor_name} for {patience} epochs)."
+                        f"(no improvement in Val RMSE for {patience} epochs)."
                     )
                     break
 

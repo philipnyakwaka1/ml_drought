@@ -3,8 +3,9 @@ src/models/dataloader.py
 
 PyTorch DataLoader with month one-hot encoding, configurable teleconnection
 selection (e.g., DMI-only, Niño 3.4-only, both, or none), flexible dynamic and
-static predictor subsetting for ablation studies, strict vegetation-index
-mutual exclusion, and safe file handling.
+static predictor subsetting for ablation studies, strict mutual exclusion of
+competing vegetation and precipitation indices (`VCI`/`VCI3M`/`NDVI` and
+`SPI`/`SPI3M`), and safe file handling.
 """
 
 from dataclasses import dataclass
@@ -27,6 +28,12 @@ DYNAMIC_VAR_ALIASES: Dict[str, List[str]] = {
     "vci": ["modis_VCI"],
     "modis_vci": ["modis_VCI"],
     "ndvi": ["ndvi"],
+    "spi3m": ["chirps_SPI3M"],
+    "spi_3m": ["chirps_SPI3M"],
+    "chirps_spi3m": ["chirps_SPI3M"],
+    "spi": ["chirps_SPI"],
+    "spi1m": ["chirps_SPI"],
+    "chirps_spi": ["chirps_SPI"],
     "precipitation": ["chirps", "precipitation"],
     "precip": ["chirps", "precipitation"],
     "chirps": ["chirps"],
@@ -53,6 +60,10 @@ DYNAMIC_DISPLAY_NAMES: Dict[str, str] = {
     "modis_VCI3M": "VCI3M",
     "modis_VCI": "VCI1M",
     "ndvi": "NDVI",
+    "chirps_SPI3M": "SPI3M",
+    "chirps_SPI": "SPI1M",
+    "SPI_3M": "SPI3M",
+    "SPI": "SPI1M",
     "chirps": "Precipitation",
     "precipitation": "Precipitation",
     "lst_day": "Daytime LST",
@@ -372,11 +383,11 @@ class EALSTMDataLoader:
             }
             y_var = list(sample_y.data_vars)[0]
 
-        competing_vi = self._competing_vegetation_indices(y_var)
+        competing_idx = self._competing_target_indices(y_var)
         combined_dyn_exclude = list(self.exclude_dynamic_vars or [])
-        for vi in competing_vi:
-            if vi not in combined_dyn_exclude:
-                combined_dyn_exclude.append(vi)
+        for idx_var in competing_idx:
+            if idx_var not in combined_dyn_exclude:
+                combined_dyn_exclude.append(idx_var)
 
         self.active_dynamic_vars: List[str] = resolve_selected_variables(
             available=raw_dyn,
@@ -419,15 +430,29 @@ class EALSTMDataLoader:
             self.active_static_vars = []
 
     @staticmethod
-    def _competing_vegetation_indices(target_var: str) -> List[str]:
+    def _competing_target_indices(target_var: str) -> List[str]:
+        """
+        Enforce strict mutual exclusion among vegetation indices (`modis_VCI3M`,
+        `modis_VCI`, `ndvi`) and among precipitation indices (`chirps_SPI3M`,
+        `chirps_SPI`) so alternative timescales of the target are never leaked.
+        """
         t_low = target_var.lower().strip()
         if t_low == "modis_vci3m":
-            return ["modis_VCI", "ndvi"]
+            return ["modis_VCI", "ndvi", "chirps_SPI", "SPI"]
         if t_low == "modis_vci":
-            return ["modis_VCI3M", "ndvi"]
+            return ["modis_VCI3M", "ndvi", "chirps_SPI", "SPI"]
         if t_low == "ndvi":
-            return ["modis_VCI3M", "modis_VCI"]
+            return ["modis_VCI3M", "modis_VCI", "chirps_SPI", "SPI"]
+        if t_low in ("chirps_spi3m", "spi3m", "spi_3m"):
+            return ["chirps_SPI", "SPI", "modis_VCI", "ndvi"]
+        if t_low in ("chirps_spi", "spi", "spi1m"):
+            return ["chirps_SPI3M", "SPI_3M", "SPI3M", "modis_VCI", "ndvi"]
         return []
+
+    @staticmethod
+    def _competing_vegetation_indices(target_var: str) -> List[str]:
+        """Backward-compatible alias for `_competing_target_indices`."""
+        return EALSTMDataLoader._competing_target_indices(target_var)
 
     def get_dynamic_feature_names(
         self, include_month_onehot: bool = True

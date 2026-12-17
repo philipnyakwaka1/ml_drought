@@ -7,7 +7,8 @@ feature inclusion/exclusion/omission, dynamic predictor subsetting, configurable
 teleconnection inputs, multi-horizon lead-time support, optional validation set
 omission (`val_years=None` or `[]` -> checkpoint/early-stop on Train RMSE;
 non-empty `val_years` -> checkpoint/early-stop on Val RMSE), dynamic experiment
-naming, and optional NDMA drought class weighting (Lees et al., 2022).
+naming (supporting VCI, NDVI, and SPI targets), and optional NDMA drought
+class weighting (Lees et al., 2022).
 """
 
 import json
@@ -97,6 +98,10 @@ def _infer_target_from_name(name: str, default: str = "modis_VCI3M") -> str:
         return "modis_VCI"
     if low.endswith("ndvi"):
         return "ndvi"
+    if low.endswith("spi3m") or low.endswith("spi_3m"):
+        return "chirps_SPI3M"
+    if low.endswith("spi"):
+        return "chirps_SPI"
     return default
 
 
@@ -104,10 +109,6 @@ class StandardLSTMNetwork(nn.Module):
     """
     Standard recurrent network supporting unidirectional (Vanilla LSTM)
     and bidirectional (BiLSTM) modes.
-
-    Supports full static fusion (`use_static=True, static_size > 0`), subsetted
-    static features (e.g., SRTM-only), or complete static omission
-    (`use_static=False` or `static_size=0`).
     """
 
     def __init__(
@@ -229,18 +230,7 @@ class BiLSTMNetwork(StandardLSTMNetwork):
 class StandardRecurrentModel:
     """
     Modular trainer for Vanilla LSTM (`model_type="lstm"`) and Bidirectional LSTM
-    (`model_type="bilstm"`), supporting:
-      - Optional validation set control (`val_years` / `use_validation`):
-          * When `val_years` is `None` or `[]` (or `use_validation=False`), omits
-            validation data and checkpoints/early-stops on **Training RMSE**.
-          * When `val_years` is a non-empty list (e.g., `[2020, 2021, 2022]`) or
-            `use_validation=True`, checkpoints/early-stops on **Validation RMSE**.
-      - Multi-horizon lead times (`forecast_horizon=1, 3, 6`)
-      - Dynamic experiment naming when `experiment=None`
-      - Full static feature subsetting/omission (`use_static`, `include_static_vars`, `exclude_static_vars`)
-      - Dynamic variable filtering (`include_dynamic_vars`, `exclude_dynamic_vars`)
-      - Flexible teleconnection indices (`teleconnection_vars=["dmi"]`, etc.)
-      - Optional NDMA severe/extreme drought class weighting (`use_class_weights`, `drought_class_weights`)
+    (`model_type="bilstm"`), supporting VCI, NDVI, and SPI targets.
     """
 
     VALID_MODELS = ("lstm", "bilstm")
@@ -313,9 +303,6 @@ class StandardRecurrentModel:
             list(exclude_static_vars) if exclude_static_vars is not None else None
         )
 
-        # Resolve validation split usage:
-        # None or [] -> omit validation set and checkpoint on Training RMSE
-        # non-empty list (e.g. [2020, 2021, 2022]) -> use validation set & Val RMSE
         if use_validation is not None:
             self.use_validation = bool(use_validation)
             self.val_years: List[int] = [int(y) for y in val_years] if val_years is not None else []
@@ -532,22 +519,28 @@ class StandardRecurrentModel:
     ) -> torch.Tensor:
         """
         Compute Smooth L1 loss, optionally weighted by NDMA 5-tier drought severity
-        following Lees et al. (2022):
-          Class 0: Extreme (<10)
-          Class 1: Severe (10-20)
-          Class 2: Moderate (21-34)
-          Class 3: Normal (35-50)
-          Class 4: Wet (>=50)
+        (for VCI targets) or McKee et al. (1993) drought severity (for SPI targets):
+          Class 0: Extreme (VCI < 10  or SPI <= -2.0)
+          Class 1: Severe  (VCI 10-20 or -2.0 < SPI <= -1.5)
+          Class 2: Moderate(VCI 21-34 or -1.5 < SPI <= -1.0)
+          Class 3: Normal  (VCI 35-50 or -1.0 < SPI < 1.0)
+          Class 4: Wet     (VCI >= 50 or SPI >= 1.0)
         """
         if weight_tensor is None:
             return F.smooth_l1_loss(pred, y)
 
-        y_vci = y * target_std + target_mean
-        cls_idx = torch.full(y_vci.shape, 4, dtype=torch.long, device=y.device)
-        cls_idx[y_vci < 50.0] = 3
-        cls_idx[y_vci < 35.0] = 2
-        cls_idx[y_vci < 20.0] = 1
-        cls_idx[y_vci < 10.0] = 0
+        y_phys = y * target_std + target_mean
+        cls_idx = torch.full(y_phys.shape, 4, dtype=torch.long, device=y.device)
+        if "spi" in self.target_variable.lower():
+            cls_idx[y_phys < 1.0] = 3
+            cls_idx[y_phys <= -1.0] = 2
+            cls_idx[y_phys <= -1.5] = 1
+            cls_idx[y_phys <= -2.0] = 0
+        else:
+            cls_idx[y_phys < 50.0] = 3
+            cls_idx[y_phys < 35.0] = 2
+            cls_idx[y_phys < 20.0] = 1
+            cls_idx[y_phys < 10.0] = 0
 
         sample_weights = weight_tensor[cls_idx]
         elem_loss = F.smooth_l1_loss(pred, y, reduction="none")
@@ -561,7 +554,6 @@ class StandardRecurrentModel:
         val_years: Optional[Sequence[int]] = None,
         use_validation: Optional[bool] = None,
     ) -> StandardLSTMNetwork:
-        # Allow overriding validation flag directly in `.train(...)` as well as `__init__(...)`
         if use_validation is not None:
             self.use_validation = bool(use_validation)
             if val_years is not None:
@@ -589,9 +581,10 @@ class StandardRecurrentModel:
         target_mean = 0.0
         target_std = 1.0
         if self.use_class_weights:
-            if "vci" not in self.target_variable.lower():
+            t_low = self.target_variable.lower()
+            if "vci" not in t_low and "spi" not in t_low:
                 raise ValueError(
-                    f"use_class_weights=True is only supported for VCI targets, "
+                    f"use_class_weights=True is only supported for VCI or SPI targets, "
                     f"got target_variable='{self.target_variable}'."
                 )
             if self.target_variable in train_loader.dynamic_norm:
@@ -622,7 +615,8 @@ class StandardRecurrentModel:
 
         print(
             f"Training {label} ({self.experiment}) on {self.device}\n"
-            f"  Features: {self.feature_experiment} | Lookback: {self.pred_months}m | Lead Horizon: {self.forecast_horizon}m\n"
+            f"  Target: {self.target_variable} | Features: {self.feature_experiment} | "
+            f"Lookback: {self.pred_months}m | Lead Horizon: {self.forecast_horizon}m\n"
             f"  Validation: {val_desc}\n"
             f"  Active Dynamic Vars: {train_loader.active_dynamic_vars} | Teleconn: {self.teleconnection_vars}\n"
             f"  UseStatic={self.use_static} | Active Static Vars: {train_loader.active_static_vars}\n"

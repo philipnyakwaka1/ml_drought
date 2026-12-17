@@ -32,3 +32,16 @@ GEE Preprocessing:
 Local preprocessing:
 - VCI and 3 month rolling mean (moving average) of VCI (VCI3M) was calculated using the monthly climatological minimum and maximum NDVI values, which were calculated independently for each spatial pixel using the training reference period (2002 - 2019).
 
+Feature Engineering:
+- Disparate county splits (distribution of ASAL & Humid counties is done across the train, validation & test splits)
+sequence length is set to prediction months (default is 3) # seq_len = int(pred_months if expected_length is None else expected_length)
+- Normalization statistics were computed exclusively from the train dataset (2002 - 2019) 
+
+Pay keen attention to static features <static_flat = np.zeros((n_lat * n_lon, 0), dtype=np.float32)>
+
+
+Model Architecture & Training:
+Dropout (0.25) applied to both the recurrent layer, and the final hidden representation.
+Dense features == '' (ReLu to introduce non-linearity. The model is performing regression: predicting one VCI or VCI3M value for each pixel sample.)
+Hidden size == '' (Does the initialization differ when bidirectional = True?)
+Number of layers == ''

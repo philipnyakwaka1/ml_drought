@@ -1,11 +1,10 @@
 """
 src/models/dataloader.py
 
-PyTorch DataLoader with month one-hot encoding, configurable teleconnection
-selection (e.g., DMI-only, Niño 3.4-only, both, or none), flexible dynamic and
-static predictor subsetting for ablation studies, strict mutual exclusion of
-competing vegetation and precipitation indices (`VCI`/`VCI3M`/`NDVI` and
-`SPI`/`SPI3M`), and safe file handling.
+PyTorch DataLoader for VCI (`modis_VCI` & `modis_VCI3M`) drought
+forecasting with month one-hot encoding, configurable teleconnection indices
+(`dmi`, `nino34`), dynamic/static predictor subsetting for ablations, and
+strict mutual exclusion of competing vegetation indices.
 """
 
 from dataclasses import dataclass
@@ -23,63 +22,25 @@ import xarray as xr
 
 DYNAMIC_VAR_ALIASES: Dict[str, List[str]] = {
     "vci3m": ["modis_VCI3M"],
-    "modis_vci3m": ["modis_VCI3M"],
     "vci1m": ["modis_VCI"],
     "vci": ["modis_VCI"],
-    "modis_vci": ["modis_VCI"],
     "ndvi": ["ndvi"],
-    "spi3m": ["chirps_SPI3M"],
-    "spi_3m": ["chirps_SPI3M"],
-    "chirps_spi3m": ["chirps_SPI3M"],
-    "spi": ["chirps_SPI"],
-    "spi1m": ["chirps_SPI"],
-    "chirps_spi": ["chirps_SPI"],
-    "precipitation": ["chirps", "precipitation"],
-    "precip": ["chirps", "precipitation"],
-    "chirps": ["chirps"],
+    "precip": ["chirps"],
+    "precipitation": ["chirps"],
     "lst": ["lst_day"],
-    "lst_day": ["lst_day"],
-    "pet": ["potential_evaporation", "pev"],
-    "potential_evaporation": ["potential_evaporation", "pev"],
-    "pev": ["potential_evaporation", "pev"],
-    "evaporation": ["total_evaporation", "e"],
-    "soil_moisture": ["*soil_water*", "swvl*"],
 }
 
 STATIC_VAR_ALIASES: Dict[str, List[str]] = {
-    "srtm": ["elevation", "slope", "aspect", "curvature", "srtm", "dem", "*srtm*", "*dem*"],
-    "dem": ["elevation", "slope", "aspect", "srtm", "dem", "*dem*"],
-    "terrain": ["elevation", "slope", "aspect", "curvature", "*srtm*"],
+    "srtm": ["elevation", "slope", "aspect", "curvature", "*srtm*", "*dem*"],
     "pixel_means": ["*_pixel_mean"],
-    "climatology": ["*_pixel_mean", "*_global_mean"],
-    "soil": ["*soil*", "*clay*", "*sand*", "*silt*", "*soc*", "*bdod*", "*cec*", "*phh2o*"],
-    "soilgrids": ["*soil*", "*clay*", "*sand*", "*silt*", "*soc*", "*bdod*", "*cec*", "*phh2o*"],
 }
 
 DYNAMIC_DISPLAY_NAMES: Dict[str, str] = {
     "modis_VCI3M": "VCI3M",
     "modis_VCI": "VCI1M",
     "ndvi": "NDVI",
-    "chirps_SPI3M": "SPI3M",
-    "chirps_SPI": "SPI1M",
-    "SPI_3M": "SPI3M",
-    "SPI": "SPI1M",
     "chirps": "Precipitation",
-    "precipitation": "Precipitation",
     "lst_day": "Daytime LST",
-    "lst_night": "Nighttime LST",
-    "total_evaporation": "Evaporation",
-    "e": "Evaporation",
-    "potential_evaporation": "Potential Evaporation",
-    "pev": "Potential Evaporation",
-    "volumetric_soil_water_layer_1": "Soil Moisture L1",
-    "swvl1": "Soil Moisture L1",
-    "volumetric_soil_water_layer_2": "Soil Moisture L2",
-    "swvl2": "Soil Moisture L2",
-    "volumetric_soil_water_layer_3": "Soil Moisture L3",
-    "swvl3": "Soil Moisture L3",
-    "volumetric_soil_water_layer_4": "Soil Moisture L4",
-    "swvl4": "Soil Moisture L4",
 }
 
 TELECONN_DISPLAY_NAMES: Dict[str, str] = {
@@ -98,8 +59,7 @@ def resolve_selected_variables(
 ) -> List[str]:
     """
     Filter `available` variable names using optional `include` and `exclude`
-    selectors (supporting exact names, source dataset tags, case-insensitive
-    aliases, and fnmatch wildcards).
+    selectors (exact names, source dataset tags, aliases, and fnmatch wildcards).
     """
     aliases = aliases or {}
     source_map = source_map or {}
@@ -124,9 +84,7 @@ def resolve_selected_variables(
                     v
                     for v in available
                     if any(
-                        v == ap
-                        or v.lower() == ap.lower()
-                        or fnmatch.fnmatch(v.lower(), ap.lower())
+                        v.lower() == ap.lower() or fnmatch.fnmatch(v.lower(), ap.lower())
                         for ap in alias_pats
                     )
                 ]
@@ -134,8 +92,7 @@ def resolve_selected_variables(
                 hits = [
                     v
                     for v in available
-                    if fnmatch.fnmatch(v, pat_clean)
-                    or fnmatch.fnmatch(v.lower(), pat_low)
+                    if fnmatch.fnmatch(v, pat_clean) or fnmatch.fnmatch(v.lower(), pat_low)
                 ]
 
             if not hits and strict:
@@ -147,11 +104,7 @@ def resolve_selected_variables(
                     matched.append(h)
         return matched
 
-    if include is not None:
-        selected = _expand(include, strict=True)
-    else:
-        selected = list(available)
-
+    selected = _expand(include, strict=True) if include is not None else list(available)
     if exclude is not None:
         drop_set = set(_expand(exclude, strict=False))
         selected = [v for v in selected if v not in drop_set]
@@ -181,17 +134,15 @@ def normalize_teleconnection_vars(
                 resolved.append(key)
         return resolved
 
-    if use_teleconnections:
-        return ["nino34", "dmi"]
-    return []
+    return ["nino34", "dmi"] if use_teleconnections else []
 
 
 @dataclass
 class EALSTMTrainData:
-    historical: Union[np.ndarray, torch.Tensor]  # (N, seq_len, dynamic_dim)
-    static: Union[np.ndarray, torch.Tensor]  # (N, static_dim)
-    pred_months: Union[np.ndarray, torch.Tensor]  # (N,) month integers
-    latlons: Union[np.ndarray, torch.Tensor]  # (N, 2)
+    historical: Union[np.ndarray, torch.Tensor]   # (N, seq_len, dynamic_dim)
+    static: Union[np.ndarray, torch.Tensor]       # (N, static_dim)
+    pred_months: Union[np.ndarray, torch.Tensor]  # (N,) target month integers
+    latlons: Union[np.ndarray, torch.Tensor]      # (N, 2)
     y: Optional[Union[np.ndarray, torch.Tensor]] = None  # (N, 1)
 
     def to_device(self, device: torch.device) -> "EALSTMTrainData":
@@ -207,7 +158,7 @@ class EALSTMTrainData:
             static=_cvt(self.static),
             pred_months=_cvt(self.pred_months),
             latlons=_cvt(self.latlons),
-            y=_cvt(self.y) if self.y is not None else None,
+            y=_cvt(self.y),
         )
 
 
@@ -219,9 +170,9 @@ def load_teleconnection_series(
     normalize: bool = True,
 ) -> Tuple[pd.Series, Dict[str, float]]:
     """
-    Loads a monthly NOAA PSL teleconnection CSV (Niño 3.4 or DMI),
-    masks sentinel missing values (<= -50 or >= 50, such as -99.99 / -9999),
-    and optionally standardizes using strictly the training reference period.
+    Load a monthly NOAA PSL teleconnection CSV (`nino34` or `dmi`), mask sentinel
+    missing values (`<= -50` or `>= 50`), and optionally standardize using the
+    training reference period.
     """
     csv_path = Path(csv_path)
     if not csv_path.exists():
@@ -230,11 +181,9 @@ def load_teleconnection_series(
     df = pd.read_csv(csv_path)
     dates = pd.to_datetime(df.iloc[:, 0].astype(str).str.strip(), errors="coerce")
     vals = pd.to_numeric(df.iloc[:, 1], errors="coerce").astype(np.float64)
+    vals = vals.where(~vals.isin([-9999.0, -99.99]), np.nan)
 
-    vals = vals.where((vals > -50.0) & (vals < 50.0), np.nan)
-
-    periods = dates.dt.to_period("M")
-    series = pd.Series(vals.to_numpy(), index=periods, name=name).dropna()
+    series = pd.Series(vals.to_numpy(), index=dates.dt.to_period("M"), name=name).dropna()
     series = series[~series.index.duplicated(keep="last")].sort_index()
 
     ref_slice = series.loc[pd.Period(ref_start, "M") : pd.Period(ref_end, "M")]
@@ -254,7 +203,7 @@ class EALSTMDataLoader:
         self,
         data_path: Union[str, Path] = Path("data"),
         mode: str = "train",
-        experiment: str = "one_month_forecast_VCI3M",
+        experiment: str = "spatiotemporal_bilstm_VCI3M",
         batch_size: int = 256,
         shuffle: bool = True,
         normalize: bool = True,
@@ -279,20 +228,13 @@ class EALSTMDataLoader:
         self.experiment = experiment
         self.batch_size = batch_size
         self.shuffle = shuffle
+        self.normalize = normalize
         self.monthly_aggs = monthly_aggs
-        self.include_dynamic_vars = (
-            list(include_dynamic_vars) if include_dynamic_vars is not None else None
-        )
-        self.exclude_dynamic_vars = (
-            list(exclude_dynamic_vars) if exclude_dynamic_vars is not None else None
-        )
+        self.include_dynamic_vars = list(include_dynamic_vars) if include_dynamic_vars is not None else None
+        self.exclude_dynamic_vars = list(exclude_dynamic_vars) if exclude_dynamic_vars is not None else None
         self.use_static = use_static
-        self.include_static_vars = (
-            list(include_static_vars) if include_static_vars is not None else None
-        )
-        self.exclude_static_vars = (
-            list(exclude_static_vars) if exclude_static_vars is not None else None
-        )
+        self.include_static_vars = list(include_static_vars) if include_static_vars is not None else None
+        self.exclude_static_vars = list(exclude_static_vars) if exclude_static_vars is not None else None
         self.dummy_static_ones = dummy_static_ones
 
         self.teleconnection_vars: List[str] = normalize_teleconnection_vars(
@@ -303,65 +245,52 @@ class EALSTMDataLoader:
         self.device = torch.device(device)
 
         self.features_dir = self.data_path / "features" / experiment / mode
-        assert self.features_dir.exists(), (
-            f"Features directory does not exist: {self.features_dir}"
-        )
+        if not self.features_dir.exists():
+            raise FileNotFoundError(f"Features directory does not exist: {self.features_dir}")
 
         self.data_folders = sorted([
             f
             for f in self.features_dir.iterdir()
             if (f / "x.nc").exists() and (f / "y.nc").exists()
         ])
-        assert len(self.data_folders) > 0, (
-            f"No (x.nc, y.nc) sample folders found in {self.features_dir}"
-        )
+        if not self.data_folders:
+            raise FileNotFoundError(f"No (x.nc, y.nc) sample folders found in {self.features_dir}")
 
         if pred_months is not None:
             self.data_folders = [
-                f
-                for f in self.data_folders
-                if int(f.name.split("_")[1]) in pred_months
+                f for f in self.data_folders if int(f.name.split("_")[1]) in pred_months
             ]
 
-        self.normalize = normalize
         self.dynamic_norm: Dict[str, Dict[str, float]] = {}
         self.static_norm: Dict[str, Dict[str, float]] = {}
 
         if normalize:
-            with (
-                self.data_path / f"features/{experiment}/normalizing_dict.pkl"
-            ).open("rb") as f:
+            with (self.data_path / "features" / experiment / "normalizing_dict.pkl").open("rb") as f:
                 self.dynamic_norm = pickle.load(f)
 
-            static_norm_path = (
-                self.data_path / "features/static/normalizing_dict.pkl"
-            )
+            static_norm_path = self.data_path / "features/static/normalizing_dict.pkl"
             if static_norm_path.exists():
                 with static_norm_path.open("rb") as f:
                     self.static_norm = pickle.load(f)
 
         self.teleconn_series: Dict[str, pd.Series] = {}
         if self.use_teleconnections:
-            default_paths: Dict[str, Path] = {
-                "nino34": Path(nino_path)
-                if nino_path is not None
-                else self.data_path / "raw/nino/nino34.long.anom.csv",
-                "dmi": Path(dmi_path)
-                if dmi_path is not None
-                else self.data_path / "raw/dmi/dmi.had.long.csv",
+            paths_map: Dict[str, Path] = {
+                "nino34": Path(nino_path) if nino_path is not None else self.data_path / "raw/nino/nino34.long.anom.csv",
+                "dmi": Path(dmi_path) if dmi_path is not None else self.data_path / "raw/dmi/dmi.had.long.csv",
             }
             if teleconnection_paths:
                 for k, p in teleconnection_paths.items():
-                    default_paths[k.strip().lower()] = Path(p)
+                    paths_map[k.strip().lower()] = Path(p)
 
             for key in self.teleconnection_vars:
-                if key not in default_paths:
+                if key not in paths_map:
                     raise ValueError(
                         f"No CSV path configured for teleconnection '{key}'. "
                         f"Provide it via `teleconnection_paths={{'{key}': Path(...)}}`."
                     )
                 series, stats = load_teleconnection_series(
-                    default_paths[key],
+                    paths_map[key],
                     name=key,
                     ref_start=teleconn_ref_period[0],
                     ref_end=teleconn_ref_period[1],
@@ -369,9 +298,6 @@ class EALSTMDataLoader:
                 )
                 self.teleconn_series[key] = series
                 self.dynamic_norm[key] = stats
-
-        self.nino_series: Optional[pd.Series] = self.teleconn_series.get("nino34")
-        self.dmi_series: Optional[pd.Series] = self.teleconn_series.get("dmi")
 
         with xr.open_dataset(self.data_folders[0] / "x.nc") as sample_x, xr.open_dataset(
             self.data_folders[0] / "y.nc"
@@ -383,9 +309,8 @@ class EALSTMDataLoader:
             }
             y_var = list(sample_y.data_vars)[0]
 
-        competing_idx = self._competing_target_indices(y_var)
         combined_dyn_exclude = list(self.exclude_dynamic_vars or [])
-        for idx_var in competing_idx:
+        for idx_var in self._competing_vegetation_indices(y_var):
             if idx_var not in combined_dyn_exclude:
                 combined_dyn_exclude.append(idx_var)
 
@@ -430,36 +355,20 @@ class EALSTMDataLoader:
             self.active_static_vars = []
 
     @staticmethod
-    def _competing_target_indices(target_var: str) -> List[str]:
-        """
-        Enforce strict mutual exclusion among vegetation indices (`modis_VCI3M`,
-        `modis_VCI`, `ndvi`) and among precipitation indices (`chirps_SPI3M`,
-        `chirps_SPI`) so alternative timescales of the target are never leaked.
-        """
-        t_low = target_var.lower().strip()
-        if t_low == "modis_vci3m":
-            return ["modis_VCI", "ndvi", "chirps_SPI", "SPI"]
-        if t_low == "modis_vci":
-            return ["modis_VCI3M", "ndvi", "chirps_SPI", "SPI"]
-        if t_low == "ndvi":
-            return ["modis_VCI3M", "modis_VCI", "chirps_SPI", "SPI"]
-        if t_low in ("chirps_spi3m", "spi3m", "spi_3m"):
-            return ["chirps_SPI", "SPI", "modis_VCI", "ndvi"]
-        if t_low in ("chirps_spi", "spi", "spi1m"):
-            return ["chirps_SPI3M", "SPI_3M", "SPI3M", "modis_VCI", "ndvi"]
-        return []
-
-    @staticmethod
     def _competing_vegetation_indices(target_var: str) -> List[str]:
-        """Backward-compatible alias for `_competing_target_indices`."""
-        return EALSTMDataLoader._competing_target_indices(target_var)
+        """Enforce mutual exclusion among `modis_VCI3M`, `modis_VCI`, and `ndvi`."""
+        if target_var == "modis_VCI3M":
+            return ["modis_VCI", "ndvi"]
+        if target_var == "modis_VCI":
+            return ["modis_VCI3M", "ndvi"]
+        return []
 
     def get_dynamic_feature_names(
         self, include_month_onehot: bool = True
     ) -> Tuple[List[str], np.ndarray]:
         """
-        Return the exact ordered channel names for `data.historical` along with
-        a boolean mask indicating month-of-year one-hot channels.
+        Return ordered channel names for `data.historical` and a boolean mask
+        identifying month-of-year one-hot channels.
         """
         names: List[str] = []
         is_month: List[bool] = []
@@ -499,17 +408,14 @@ class EALSTMDataLoader:
             for v in self.active_dynamic_vars:
                 da = x_ds[v].values
                 if self.normalize and v in self.dynamic_norm:
-                    da = (
-                        da - self.dynamic_norm[v]["mean"]
-                    ) / self.dynamic_norm[v]["std"]
+                    da = (da - self.dynamic_norm[v]["mean"]) / self.dynamic_norm[v]["std"]
                 dyn_list.append(da)
 
                 if self.monthly_aggs:
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore", category=RuntimeWarning)
                         sp_mean = np.nanmean(da, axis=(1, 2), keepdims=True)
-                    sp_broadcast = np.broadcast_to(sp_mean, da.shape)
-                    dyn_list.append(sp_broadcast)
+                    dyn_list.append(np.broadcast_to(sp_mean, da.shape))
 
             dyn_arr = np.stack(dyn_list, axis=-1)
 
@@ -517,11 +423,7 @@ class EALSTMDataLoader:
                 seq_periods = pd.DatetimeIndex(x_ds.time.values).to_period("M")
                 tele_cols = []
                 for key in self.teleconnection_vars:
-                    vals = (
-                        self.teleconn_series[key]
-                        .reindex(seq_periods)
-                        .to_numpy(dtype=np.float32)
-                    )
+                    vals = self.teleconn_series[key].reindex(seq_periods).to_numpy(dtype=np.float32)
                     if np.isnan(vals).any():
                         raise ValueError(
                             f"Missing '{key}' values for lookback months {list(seq_periods)} "
@@ -529,7 +431,7 @@ class EALSTMDataLoader:
                         )
                     tele_cols.append(vals)
 
-                tele_vec = np.stack(tele_cols, axis=-1)  # (T, K)
+                tele_vec = np.stack(tele_cols, axis=-1)
                 tele_grid = np.broadcast_to(
                     tele_vec[:, np.newaxis, np.newaxis, :],
                     (len(seq_periods), n_lat, n_lon, tele_vec.shape[-1]),
@@ -545,14 +447,10 @@ class EALSTMDataLoader:
             dyn_arr = np.concatenate([dyn_arr, month_oh_grid], axis=-1)
 
             time_len, _, _, n_feats = dyn_arr.shape
-            dyn_flat = dyn_arr.transpose(1, 2, 0, 3).reshape(
-                n_lat * n_lon, time_len, n_feats
-            )
+            dyn_flat = dyn_arr.transpose(1, 2, 0, 3).reshape(n_lat * n_lon, time_len, n_feats)
 
             lon_grid, lat_grid = np.meshgrid(lons, lats)
-            latlon_flat = np.stack(
-                [lat_grid.flatten(), lon_grid.flatten()], axis=-1
-            )
+            latlon_flat = np.stack([lat_grid.flatten(), lon_grid.flatten()], axis=-1)
 
             if self.use_static and self.static_ds is not None and self.active_static_vars:
                 static_aligned = self.static_ds.sel(lat=x_ds.lat, lon=x_ds.lon)
@@ -560,13 +458,9 @@ class EALSTMDataLoader:
                 for v in self.active_static_vars:
                     s_da = static_aligned[v].values
                     if self.normalize and v in self.static_norm:
-                        s_da = (
-                            s_da - self.static_norm[v]["mean"]
-                        ) / self.static_norm[v]["std"]
+                        s_da = (s_da - self.static_norm[v]["mean"]) / self.static_norm[v]["std"]
                     static_list.append(s_da)
-                static_flat = np.stack(static_list, axis=-1).reshape(
-                    n_lat * n_lon, -1
-                )
+                static_flat = np.stack(static_list, axis=-1).reshape(n_lat * n_lon, -1)
             elif self.dummy_static_ones:
                 static_flat = np.ones((n_lat * n_lon, 1), dtype=np.float32)
             else:
@@ -574,20 +468,14 @@ class EALSTMDataLoader:
 
             y_vals = y_ds[y_var].values.squeeze()
             if self.normalize and y_var in self.dynamic_norm:
-                y_vals = (
-                    y_vals - self.dynamic_norm[y_var]["mean"]
-                ) / self.dynamic_norm[y_var]["std"]
+                y_vals = (y_vals - self.dynamic_norm[y_var]["mean"]) / self.dynamic_norm[y_var]["std"]
             y_flat = y_vals.flatten()[:, np.newaxis]
 
-            valid = np.isfinite(y_flat.squeeze()) & np.isfinite(dyn_flat).all(
-                axis=(1, 2)
-            )
+            valid = np.isfinite(y_flat.squeeze()) & np.isfinite(dyn_flat).all(axis=(1, 2))
             if static_flat.shape[-1] > 0:
                 valid = valid & np.isfinite(static_flat).all(axis=1)
 
-            pred_months_arr = np.full(
-                (n_lat * n_lon,), target_month, dtype=np.int64
-            )
+            pred_months_arr = np.full((n_lat * n_lon,), target_month, dtype=np.int64)
 
             return EALSTMTrainData(
                 historical=dyn_flat[valid],
@@ -599,9 +487,7 @@ class EALSTMDataLoader:
 
     def get_batches(
         self,
-    ) -> Iterator[
-        Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-    ]:
+    ) -> Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
         folders = list(self.data_folders)
         if self.shuffle:
             np.random.shuffle(folders)
