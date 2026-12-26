@@ -594,3 +594,400 @@ if (
 
 #==============================================================================
 
+# ==============================================================================
+# Colab Script: Online Server-Side Export of Missing 1 km MODIS Scenes
+# - Exports ONLY the missing scenes (414 baseline 2010-2019 + 276 val/test
+#   2020-2025 = 690 total) directly into your existing unique Drive folder,
+#   keeping the 403 already-exported files untouched (final total: 1,093).
+# - Optional toggle to also include available 2026 composites for NRT.
+# - After the submission loop finishes (~3-5 min), ALL exports run on Google's
+#   Earth Engine servers — you can safely close Colab and your browser.
+# ==============================================================================
+import json
+from pathlib import Path
+import re
+import time
+
+import ee
+
+# 1. Authenticate & initialize Earth Engine (replace with your EE Cloud project ID)
+GCP_PROJECT = "philnygma"  # Find at top-right of code.earthengine.google.com
+ee.Authenticate()
+ee.Initialize(project=GCP_PROJECT)
+
+# 2. Match your existing 1 km Whittaker export settings
+ROI = ee.Geometry.Rectangle([33.501, -5.202, 42.283, 6.002])
+DRIVE_FOLDER = "GEE_MODIS_1km_8Day_Whittaker_2002_2025_latest"  # Now unique in Drive
+FILE_PREFIX = "ndvi_modis_kenya_"
+EXPORT_SCALE = 1000
+EXPORT_MAX_PIXELS = 1e9
+CRS = "EPSG:4326"
+NODATA_VAL = -9999
+
+# 3. Export Scope
+EXPORT_MISSING_BASELINE_2010_2019 = True   # 414 missing files
+EXPORT_VAL_TEST_2020_2025 = True           # 276 missing files ("the other ones")
+INCLUDE_2026 = True                       # Set True to also grab available 2026 scenes
+
+FILE_PAT = re.compile(r"(\d{8}_(?:MOD|MYD))\.tif$", re.IGNORECASE)
+
+# 4. Double-check files currently in Drive (skips the 403 already-exported files)
+drive_dir = Path("/content/drive/MyDrive") / DRIVE_FOLDER
+drive_present = set()
+if drive_dir.exists():
+    drive_present = {
+        m.group(1).upper()
+        for p in drive_dir.glob("*.tif")
+        if (m := FILE_PAT.search(p.name))
+    }
+    print(f"Found {len(drive_present)} existing GeoTIFF(s) in {drive_dir} (will skip).")
+else:
+    print(f"[Info] Drive not mounted at {drive_dir}; relying on missing_modis_ids_2002_2025.txt.")
+
+# 5. Load missing 2002-2025 IDs from the audit file
+missing_txt_path = Path("/content/drive/MyDrive/missing_modis_ids_2002_2025.txt")
+missing_txt = missing_txt_path.read_text()
+match = re.search(r"(\[.*\])", missing_txt, flags=re.S)
+if not match:
+    raise ValueError(f"Could not parse targetIds list in {missing_txt_path}")
+
+all_missing_ids = [fid.upper() for fid in json.loads(match.group(1))]
+target_ids = []
+for fid in all_missing_ids:
+    yr = int(fid[:4])
+    if fid in drive_present:
+        continue
+    if yr <= 2019 and EXPORT_MISSING_BASELINE_2010_2019:
+        target_ids.append(fid)
+    elif 2020 <= yr <= 2025 and EXPORT_VAL_TEST_2020_2025:
+        target_ids.append(fid)
+
+target_ids = sorted(set(target_ids))
+print(f"Queued from 2002-2025 missing list: {len(target_ids)}")
+
+
+def prepare_modis13(image, sensor_tag):
+    ndvi = image.select("NDVI").toInt32()
+    doy = image.select("DayOfYear").toInt32()
+    qa = image.select("DetailedQA").toInt32()
+    vi_usefulness = qa.rightShift(2).bitwiseAnd(15).toInt32().rename("VI_Usefulness")
+
+    stacked = ee.Image.cat([ndvi, doy, vi_usefulness, qa]).clip(ROI).unmask(NODATA_VAL)
+
+    acq_date = ee.Date(image.get("system:time_start"))
+    date_str = acq_date.format("yyyyMMdd", "UTC")
+    file_id = date_str.cat("_").cat(sensor_tag)
+
+    return stacked.set({
+        "system:time_start": acq_date.millis(),
+        "file_id": file_id,
+        "date_str": date_str,
+        "sensor": sensor_tag,
+    })
+
+
+# 6. Build combined Terra + Aqua 1 km collection
+min_year = min((int(fid[:4]) for fid in target_ids), default=2026)
+max_year = 2026 if INCLUDE_2026 else max((int(fid[:4]) for fid in target_ids), default=2025)
+
+terra = (
+    ee.ImageCollection("MODIS/061/MOD13A2")
+    .filterBounds(ROI)
+    .filterDate(f"{min_year}-01-01", f"{max_year + 1}-01-01")
+    .map(lambda img: prepare_modis13(img, "MOD"))
+)
+aqua = (
+    ee.ImageCollection("MODIS/061/MYD13A2")
+    .filterBounds(ROI)
+    .filterDate(f"{min_year}-01-01", f"{max_year + 1}-01-01")
+    .map(lambda img: prepare_modis13(img, "MYD"))
+)
+full_col = terra.merge(aqua)
+
+if INCLUDE_2026:
+    ids_2026 = (
+        full_col.filterDate("2026-01-01", "2027-01-01")
+        .aggregate_array("file_id")
+        .getInfo()
+    )
+    new_2026 = sorted(fid for fid in ids_2026 if fid not in drive_present)
+    print(f"Adding {len(new_2026)} available 2026 composite(s).")
+    target_ids = sorted(set(target_ids) | set(new_2026))
+
+if not target_ids:
+    raise SystemExit("Nothing to export — all requested scenes are already in Drive!")
+
+batch_col = full_col.filter(ee.Filter.inList("file_id", ee.List(target_ids))).sort("file_id")
+found_ids = batch_col.aggregate_array("file_id").getInfo()
+not_found = sorted(set(target_ids) - set(found_ids))
+
+print(f"Found in GEE: {len(found_ids)} / {len(target_ids)} ({found_ids[0]} -> {found_ids[-1]})")
+if not_found:
+    print("NOT found in GEE archive:", not_found)
+
+# 7. Skip anything already READY/RUNNING (safe to re-run if interrupted)
+active_states = {"READY", "RUNNING"}
+active_descs = {
+    t.config.get("description")
+    for t in ee.batch.Task.list()
+    if t.state in active_states
+}
+
+# 8. Submit tasks directly to Earth Engine servers with retry
+submitted = 0
+skipped_active = 0
+failed_submit = []
+
+for fid in found_ids:
+    filename = f"{FILE_PREFIX}{fid}"
+    if filename in active_descs:
+        skipped_active += 1
+        continue
+
+    img = ee.Image(batch_col.filter(ee.Filter.eq("file_id", fid)).first())
+    for attempt in range(1, 4):
+        try:
+            task = ee.batch.Export.image.toDrive(
+                image=img,
+                description=filename,
+                folder=DRIVE_FOLDER,
+                fileNamePrefix=filename,
+                region=ROI,
+                scale=EXPORT_SCALE,
+                crs=CRS,
+                maxPixels=EXPORT_MAX_PIXELS,
+                fileFormat="GeoTIFF",
+                formatOptions={"noData": NODATA_VAL},
+            )
+            task.start()
+            submitted += 1
+            break
+        except Exception as exc:
+            if attempt == 3:
+                failed_submit.append((fid, str(exc)))
+                print(f"  [FAILED after 3 tries] {filename}: {exc}")
+            else:
+                time.sleep(2.0 * attempt)
+
+    if submitted > 0 and (submitted % 50 == 0):
+        print(f"  Submitted {submitted}/{len(found_ids) - skipped_active} tasks (latest: {filename})")
+        time.sleep(0.5)
+    else:
+        time.sleep(0.1)
+
+print(
+    f"\nSubmission finished! Submitted: {submitted} | Already active: {skipped_active} | "
+    f"Failed to submit: {len(failed_submit)}"
+)
+if failed_submit:
+    print("Re-run this cell once to retry failed submissions:", [f[0] for f in failed_submit])
+else:
+    print("All tasks are now queued on Earth Engine servers — you can safely close Colab and your browser.")
+
+#==============================================================================
+# ==============================================================================
+# Colab Script: Online Server-Side Export of Missing 1 km MODIS Scenes
+# - Exports ONLY the missing scenes (414 baseline 2010-2019 + 276 val/test
+#   2020-2025 = 690 total) directly into your existing unique Drive folder,
+#   keeping the 403 already-exported files untouched (final total: 1,093).
+# - Optional toggle to also include available 2026 composites for NRT.
+# - After the submission loop finishes (~3-5 min), ALL exports run on Google's
+#   Earth Engine servers — you can safely close Colab and your browser.
+# ==============================================================================
+import json
+from pathlib import Path
+import re
+import time
+
+import ee
+
+# 1. Authenticate & initialize Earth Engine (replace with your EE Cloud project ID)
+GCP_PROJECT = "philnygma"  # Find at top-right of code.earthengine.google.com
+ee.Authenticate()
+ee.Initialize(project=GCP_PROJECT)
+
+# 2. Match your existing 1 km Whittaker export settings
+ROI = ee.Geometry.Rectangle([33.501, -5.202, 42.283, 6.002])
+DRIVE_FOLDER = "GEE_MODIS_1km_8Day_Whittaker_2002_2025_latest"  # Now unique in Drive
+FILE_PREFIX = "ndvi_modis_kenya_"
+EXPORT_SCALE = 1000
+EXPORT_MAX_PIXELS = 1e9
+CRS = "EPSG:4326"
+NODATA_VAL = -9999
+
+# 3. Export Scope
+EXPORT_MISSING_BASELINE_2010_2019 = True   # 414 missing files
+EXPORT_VAL_TEST_2020_2025 = True           # 276 missing files ("the other ones")
+INCLUDE_2026 = True                       # Set True to also grab available 2026 scenes
+
+FILE_PAT = re.compile(r"(\d{8}_(?:MOD|MYD))\.tif$", re.IGNORECASE)
+
+# 4. Double-check files currently in Drive (skips the 403 already-exported files)
+drive_dir = Path("/content/drive/MyDrive") / DRIVE_FOLDER
+drive_present = set()
+if drive_dir.exists():
+    drive_present = {
+        m.group(1).upper()
+        for p in drive_dir.glob("*.tif")
+        if (m := FILE_PAT.search(p.name))
+    }
+    print(f"Found {len(drive_present)} existing GeoTIFF(s) in {drive_dir} (will skip).")
+else:
+    print(f"[Info] Drive not mounted at {drive_dir}; relying on missing_modis_ids_2002_2025.txt.")
+
+# 5. Load missing 2002-2025 IDs from the audit file
+missing_txt_path = Path("/content/drive/MyDrive/missing_modis_ids_2002_2025.txt")
+missing_txt = missing_txt_path.read_text()
+match = re.search(r"(\[.*\])", missing_txt, flags=re.S)
+if not match:
+    raise ValueError(f"Could not parse targetIds list in {missing_txt_path}")
+
+all_missing_ids = [fid.upper() for fid in json.loads(match.group(1))]
+target_ids = []
+for fid in all_missing_ids:
+    yr = int(fid[:4])
+    if fid in drive_present:
+        continue
+    if yr <= 2019 and EXPORT_MISSING_BASELINE_2010_2019:
+        target_ids.append(fid)
+    elif 2020 <= yr <= 2025 and EXPORT_VAL_TEST_2020_2025:
+        target_ids.append(fid)
+
+target_ids = sorted(set(target_ids))
+print(f"Queued from 2002-2025 missing list: {len(target_ids)}")
+
+
+def prepare_modis13(image, sensor_tag):
+    ndvi = image.select("NDVI").toInt32()
+    doy = image.select("DayOfYear").toInt32()
+    qa = image.select("DetailedQA").toInt32()
+    vi_usefulness = qa.rightShift(2).bitwiseAnd(15).toInt32().rename("VI_Usefulness")
+
+    stacked = ee.Image.cat([ndvi, doy, vi_usefulness, qa]).clip(ROI).unmask(NODATA_VAL)
+
+    acq_date = ee.Date(image.get("system:time_start"))
+    date_str = acq_date.format("yyyyMMdd", "UTC")
+    file_id = date_str.cat("_").cat(sensor_tag)
+
+    return stacked.set({
+        "system:time_start": acq_date.millis(),
+        "file_id": file_id,
+        "date_str": date_str,
+        "sensor": sensor_tag,
+    })
+
+
+# 6. Build combined Terra + Aqua 1 km collection
+min_year = min((int(fid[:4]) for fid in target_ids), default=2026)
+max_year = 2026 if INCLUDE_2026 else max((int(fid[:4]) for fid in target_ids), default=2025)
+
+terra = (
+    ee.ImageCollection("MODIS/061/MOD13A2")
+    .filterBounds(ROI)
+    .filterDate(f"{min_year}-01-01", f"{max_year + 1}-01-01")
+    .map(lambda img: prepare_modis13(img, "MOD"))
+)
+aqua = (
+    ee.ImageCollection("MODIS/061/MYD13A2")
+    .filterBounds(ROI)
+    .filterDate(f"{min_year}-01-01", f"{max_year + 1}-01-01")
+    .map(lambda img: prepare_modis13(img, "MYD"))
+)
+full_col = terra.merge(aqua)
+
+if INCLUDE_2026:
+    ids_2026 = (
+        full_col.filterDate("2026-01-01", "2027-01-01")
+        .aggregate_array("file_id")
+        .getInfo()
+    )
+    new_2026 = sorted(fid for fid in ids_2026 if fid not in drive_present)
+    print(f"Adding {len(new_2026)} available 2026 composite(s).")
+    target_ids = sorted(set(target_ids) | set(new_2026))
+
+if not target_ids:
+    raise SystemExit("Nothing to export — all requested scenes are already in Drive!")
+
+batch_col = full_col.filter(ee.Filter.inList("file_id", ee.List(target_ids))).sort("file_id")
+found_ids = batch_col.aggregate_array("file_id").getInfo()
+not_found = sorted(set(target_ids) - set(found_ids))
+
+print(f"Found in GEE: {len(found_ids)} / {len(target_ids)} ({found_ids[0]} -> {found_ids[-1]})")
+if not_found:
+    print("NOT found in GEE archive:", not_found)
+
+# 7. Skip anything already READY/RUNNING (safe to re-run if interrupted)
+active_states = {"READY", "RUNNING"}
+active_descs = {
+    t.config.get("description")
+    for t in ee.batch.Task.list()
+    if t.state in active_states
+}
+
+# 8. Submit tasks directly to Earth Engine servers with retry
+submitted = 0
+skipped_active = 0
+failed_submit = []
+
+for fid in found_ids:
+    filename = f"{FILE_PREFIX}{fid}"
+    if filename in active_descs:
+        skipped_active += 1
+        continue
+
+    img = ee.Image(batch_col.filter(ee.Filter.eq("file_id", fid)).first())
+    for attempt in range(1, 4):
+        try:
+            task = ee.batch.Export.image.toDrive(
+                image=img,
+                description=filename,
+                folder=DRIVE_FOLDER,
+                fileNamePrefix=filename,
+                region=ROI,
+                scale=EXPORT_SCALE,
+                crs=CRS,
+                maxPixels=EXPORT_MAX_PIXELS,
+                fileFormat="GeoTIFF",
+                formatOptions={"noData": NODATA_VAL},
+            )
+            task.start()
+            submitted += 1
+            break
+        except Exception as exc:
+            if attempt == 3:
+                failed_submit.append((fid, str(exc)))
+                print(f"  [FAILED after 3 tries] {filename}: {exc}")
+            else:
+                time.sleep(2.0 * attempt)
+
+    if submitted > 0 and (submitted % 50 == 0):
+        print(f"  Submitted {submitted}/{len(found_ids) - skipped_active} tasks (latest: {filename})")
+        time.sleep(0.5)
+    else:
+        time.sleep(0.1)
+
+print(
+    f"\nSubmission finished! Submitted: {submitted} | Already active: {skipped_active} | "
+    f"Failed to submit: {len(failed_submit)}"
+)
+if failed_submit:
+    print("Re-run this cell once to retry failed submissions:", [f[0] for f in failed_submit])
+else:
+    print("All tasks are now queued on Earth Engine servers — you can safely close Colab and your browser.")
+
+#=============================================================================
+
+from collections import Counter
+import ee
+
+ee.Authenticate()
+ee.Initialize(project="philnygma")
+
+tasks = [t for t in ee.batch.Task.list() if (t.config.get("description") or "").startswith("ndvi_modis_kenya_")]
+print("Task states:", dict(Counter(t.state for t in tasks)))
+failed = [(t.config.get("description"), t.status().get("error_message")) for t in tasks if t.state == "FAILED"]
+if failed:
+    print("Failed tasks (first 10):", failed[:10])
+
+#=============================================================================
+
