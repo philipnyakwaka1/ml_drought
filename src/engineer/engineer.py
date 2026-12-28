@@ -25,33 +25,63 @@ from .utils import minus_months
 
 
 # Stratified 47-county spatiotemporal split across Kenya's agro-ecological zones
+# KENYA_COUNTY_SPLIT: Dict[str, List[str]] = {
+#     "train": [
+#         # Arid (5 of 8 — covers #1, #4, #5, #7, and #8 lowest mean NDVI counties)
+#         "Marsabit", "Wajir", "Mandera", "Garissa", "Samburu",
+#         # Semi-Arid (9 of 15)
+#         "Kajiado", "Taita Taveta", "Makueni", "West Pokot", "Meru",
+#         "Tharaka Nithi", "Embu", "Narok", "Nyeri",
+#         # Non-ASAL / Sub-Humid & Humid (15 of 24)
+#         "Bomet", "Bungoma", "Busia", "Elgeyo Marakwet", "Homa Bay",
+#         "Kericho", "Kiambu", "Kirinyaga", "Kisii", "Migori",
+#         "Mombasa", "Nairobi", "Nandi", "Nyandarua", "Siaya",
+#     ],
+#     "val": [
+#         # Arid (1 of 8 — #3 lowest mean NDVI county)
+#         "Isiolo",
+#         # Semi-Arid (3 of 15)
+#         "Laikipia", "Baringo", "Kilifi",
+#         # Non-ASAL / Sub-Humid & Humid (4 of 24)
+#         "Machakos", "Nakuru", "Kakamega", "Nyamira",
+#     ],
+#     "test": [
+#         # Arid (2 of 8 — #2 and #6 lowest mean NDVI counties)
+#         "Turkana", "Tana River",
+#         # Semi-Arid (3 of 15)
+#         "Kitui", "Kwale", "Lamu",
+#         # Non-ASAL / Sub-Humid & Humid (5 of 24)
+#         "Trans Nzoia", "Uasin Gishu", "Kisumu", "Vihiga", "Murang'a",
+#     ],
+# }
+
 KENYA_COUNTY_SPLIT: Dict[str, List[str]] = {
     "train": [
-        # Arid (5 of 8 — covers #1, #4, #5, #7, and #8 lowest mean NDVI counties)
-        "Marsabit", "Wajir", "Mandera", "Garissa", "Samburu",
-        # Semi-Arid (9 of 15)
-        "Kajiado", "Taita Taveta", "Makueni", "West Pokot", "Meru",
-        "Tharaka Nithi", "Embu", "Narok", "Nyeri",
+        # Arid (3 of 9)
+        "Tana River", "Garissa", "Samburu",
+        # Semi-Arid (7 of 14)
+        "Kajiado", "Taita Taveta", "Makueni", "West Pokot",
+        "Tharaka Nithi", "Narok", "Nyeri",
         # Non-ASAL / Sub-Humid & Humid (15 of 24)
         "Bomet", "Bungoma", "Busia", "Elgeyo Marakwet", "Homa Bay",
         "Kericho", "Kiambu", "Kirinyaga", "Kisii", "Migori",
-        "Mombasa", "Nairobi", "Nandi", "Nyandarua", "Siaya",
+        "Mombasa", "Nairobi", "Nandi", "Vihiga", "Siaya",
     ],
     "val": [
-        # Arid (1 of 8 — #3 lowest mean NDVI county)
-        "Isiolo",
-        # Semi-Arid (3 of 15)
-        "Laikipia", "Baringo", "Kilifi",
-        # Non-ASAL / Sub-Humid & Humid (4 of 24)
-        "Machakos", "Nakuru", "Kakamega", "Nyamira",
+        # Arid (2 of 9)
+        "Isiolo", "Baringo",
+        # Semi-Arid (4 of 14)
+        "Laikipia", "Kilifi", "Machakos", "Meru",
+        # Non-ASAL / Sub-Humid & Humid (3 of 23)
+        "Nakuru", "Kakamega", "Nyamira",
     ],
     "test": [
-        # Arid (2 of 8 — #2 and #6 lowest mean NDVI counties)
-        "Turkana", "Tana River",
-        # Semi-Arid (3 of 15)
-        "Kitui", "Kwale", "Lamu",
+        # Arid (4 of 9)
+        "Turkana", "Marsabit", "Wajir", "Mandera",
+        # Semi-Arid (4 of 14)
+        "Kitui", "Kwale", "Lamu", "Embu",
         # Non-ASAL / Sub-Humid & Humid (5 of 24)
-        "Trans Nzoia", "Uasin Gishu", "Kisumu", "Vihiga", "Murang'a",
+        "Trans Nzoia", "Uasin Gishu", "Kisumu", "Nyandarua", "Murang'a",
     ],
 }
 
