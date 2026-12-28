@@ -46,3 +46,5 @@ Dense features == '' (ReLu to introduce non-linearity. The model is performing r
 Hidden size == '' (Does the initialization differ when bidirectional = True?)
 Number of layers == ''
 Adam optimizer, lr = 0.001, huberloss function
+
+

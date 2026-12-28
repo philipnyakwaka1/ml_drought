@@ -1,3 +1,17 @@
+# %cd /content/ml_drought
+# !python -m src.preprocessor.whittaker_baseline \
+#   --raw-dir /content/drive/MyDrive/GEE_MODIS_1km_8Day_Whittaker_2002_2025_latest \
+#   --output-root /content/drive/MyDrive/ml_drought/data_whittaker_1km \
+#   --counties-path /content/drive/MyDrive/ml_drought/data_nowhittaker_sorted/boundaries/kenya_counties.gpkg \
+#   --calibrate-lambda
+
+# %cd /content/ml_drought
+# !python -m src.preprocessor.whittaker_nrt \
+#   --mode hindcast \
+#   --raw-dir /content/drive/MyDrive/GEE_MODIS_1km_8Day_Whittaker_2002_2025_latest \
+#   --output-root /content/drive/MyDrive/ml_drought/data_whittaker_1km \
+#   --counties-path /content/drive/MyDrive/ml_drought/data_nowhittaker_sorted/boundaries/kenya_counties.gpkg
+
 # ------------------------------------------------------------------------------
 # Authentic Mean MODIS NDVI Across Kenya — Training Period (2002–2019)
 # Uses custom reddish-brown to deep-green colormap & downloads PNG in Colab
