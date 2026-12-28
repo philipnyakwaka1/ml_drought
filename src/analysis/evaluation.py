@@ -11,22 +11,33 @@ Metrics reported (no NSE duplication — R² equals sample-mean NSE):
          error exceeds predicting that subset's constant mean)
 - MAE  : Mean Absolute Error (%)
 - EVS  : Explained Variance Score (bias-removed variance agreement)
+- Bias : Mean error `mean(pred - obs)` (%)
+- r    : Pearson correlation coefficient
 
 Evaluation levels included:
-1. All Valid Pixel-Months (Pooled, no spatial aggregation):
-   - Hexbin scatter plot (`scatter_obs_pred.png`) with RMSE, MAE, R², EVS
-   - Pixel-level 5-tier NDMA drought confusion matrix & per-class table
-     (`pixel_confusion_matrix.png`, `pixel_ndma_class_metrics.csv`)
-2. County-Aggregated Monthly Spatial-Mean Time Series (NDMA administrative unit):
-   - Domain-wide & per-county RMSE, R², MAE, EVS (`global_metrics.csv`,
-     `global_timeseries.png`, `county_metrics.csv`, `county_timeseries.csv`,
-     `county_timeseries.png`, `county_metrics_summary.png`,
-     `scatter_county_mean.png`)
+1. County-Aggregated Monthly Spatial-Mean Time Series (PRIMARY — NDMA unit):
+   - Per-county metrics (`county_metrics.csv`, `county_timeseries.csv`,
+     `county_timeseries.png`, `county_metrics_summary.png`)
+   - Summary aggregations across counties (`county_summary_metrics.csv` &
+     `global_metrics.csv`):
+       * County Macro Mean (Unweighted mean of individual county metrics) — PRIMARY
+       * County Macro Median (robust to small-county outliers)
+       * County Pixel-Weighted Mean (area-weighted mean of per-county metrics,
+         no cross-county error cancellation)
+       * Pooled County-Months (matches `scatter_county_mean.png`)
+   - County-level scatter (`scatter_county_mean.png`) colored by county with
+     both 1:1 reference line and OLS regression line
    - County-level 5-tier NDMA drought confusion matrix, per-class table, and
      binary drought contingency triggers <35 and <20
      (`county_confusion_matrix.png`, `county_ndma_class_metrics.csv`,
      `county_drought_triggers.csv`)
-3. Explainability (cuDNN-safe SHAP GradientExplainer):
+2. All Valid Pixel-Months (Pooled, no spatial aggregation — diagnostic):
+   - Hexbin scatter plot (`scatter_obs_pred.png`) with RMSE, MAE, R², EVS
+   - Pixel-level 5-tier NDMA drought confusion matrix & per-class table
+     (`pixel_confusion_matrix.png`, `pixel_ndma_class_metrics.csv`)
+3. Domain Spatial-Mean Monthly Time Series (secondary cross-county context):
+   - `global_timeseries.png` & final row of `global_metrics.csv`
+4. Explainability (cuDNN-safe SHAP GradientExplainer):
    - Full Shapley importance table (printed + `shap_dynamic_ranking.csv`),
      per-lag breakdown (`shap_dynamic_by_lag.csv`), and horizontal bar plot
      (`shap_importance_ranking.png`)
@@ -122,25 +133,56 @@ def _finalize_figure(fig: plt.Figure, save_path: Path, show_plots: bool) -> None
 
 
 def compute_core_metrics(obs: np.ndarray, pred: np.ndarray) -> Dict[str, Any]:
-    """Compute RMSE, R², MAE, EVS, and valid sample count on aligned 1D arrays."""
+    """
+    Compute RMSE, R², MAE, EVS, Bias, Pearson r, observed/predicted means,
+    and valid sample count on aligned 1D arrays.
+    """
     valid = np.isfinite(obs) & np.isfinite(pred)
     y = obs[valid].astype(np.float64)
     yhat = pred[valid].astype(np.float64)
     n = y.size
 
     if n == 0:
-        return {"RMSE": np.nan, "R2": np.nan, "MAE": np.nan, "EVS": np.nan, "N": 0}
+        return {
+            "RMSE": np.nan,
+            "R2": np.nan,
+            "MAE": np.nan,
+            "EVS": np.nan,
+            "Bias": np.nan,
+            "r": np.nan,
+            "Obs_Mean": np.nan,
+            "Pred_Mean": np.nan,
+            "N": 0,
+        }
 
     rmse = float(np.sqrt(mean_squared_error(y, yhat)))
     mae = float(mean_absolute_error(y, yhat))
-    if n >= 2 and float(np.var(y)) > _VAR_EPS:
+    bias = float(np.mean(yhat - y))
+    obs_mean = float(np.mean(y))
+    pred_mean = float(np.mean(yhat))
+
+    var_y = float(np.var(y))
+    var_yhat = float(np.var(yhat))
+    if n >= 2 and var_y > _VAR_EPS:
         r2 = float(r2_score(y, yhat))
         evs = float(explained_variance_score(y, yhat))
+        r = float(np.corrcoef(y, yhat)[0, 1]) if var_yhat > _VAR_EPS else np.nan
     else:
         r2 = np.nan
         evs = np.nan
+        r = np.nan
 
-    return {"RMSE": rmse, "R2": r2, "MAE": mae, "EVS": evs, "N": int(n)}
+    return {
+        "RMSE": rmse,
+        "R2": r2,
+        "MAE": mae,
+        "EVS": evs,
+        "Bias": bias,
+        "r": r,
+        "Obs_Mean": obs_mean,
+        "Pred_Mean": pred_mean,
+        "N": int(n),
+    }
 
 
 def compute_spatial_mean_series(
@@ -161,6 +203,92 @@ def compute_spatial_mean_series(
     obs_ts[ok] = obs_sum[ok] / counts[ok]
     pred_ts[ok] = pred_sum[ok] / counts[ok]
     return obs_ts, pred_ts, counts
+
+
+def _weighted_nanmean(values: np.ndarray, weights: np.ndarray) -> float:
+    """Compute weighted mean ignoring non-finite values."""
+    ok = np.isfinite(values) & np.isfinite(weights) & (weights > 0)
+    if not np.any(ok):
+        return float("nan")
+    return float(np.sum(values[ok] * weights[ok]) / np.sum(weights[ok]))
+
+
+def summarize_county_metrics(
+    metrics_raw_df: pd.DataFrame,
+    county_df: pd.DataFrame,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Build standardized county-level aggregate summaries from UNROUNDED
+    per-county metrics (`metrics_raw_df`) and county-month pairs (`county_df`).
+
+    Returns `(summary_df, summary_dict)`:
+      - County Macro Mean (Unweighted): arithmetic mean of per-county metrics (PRIMARY)
+      - County Macro Median           : median across counties (robust to outliers)
+      - County Macro Std              : spread (sample std, ddof=1) across counties
+      - County Pixel-Weighted Mean    : weighted by each county's pixel-months
+                                        (no cross-county error cancellation)
+      - Pooled County-Months          : computed over all `(county, month)` pairs together
+                                        (matches `scatter_county_mean.png`)
+    """
+    metric_cols = ("RMSE", "R2", "MAE", "EVS", "Bias", "r")
+    n_counties = int(len(metrics_raw_df))
+    if n_counties == 0 or county_df.empty:
+        return pd.DataFrame(), {}
+
+    w_px = metrics_raw_df["Total_Pixel_Months"].to_numpy(dtype=np.float64)
+    pooled = compute_core_metrics(
+        county_df["obs"].to_numpy(dtype=np.float64),
+        county_df["pred"].to_numpy(dtype=np.float64),
+    )
+
+    macro_mean = {c: float(np.nanmean(metrics_raw_df[c].to_numpy(dtype=np.float64))) for c in metric_cols}
+    macro_median = {c: float(np.nanmedian(metrics_raw_df[c].to_numpy(dtype=np.float64))) for c in metric_cols}
+    macro_std = {
+        c: float(np.nanstd(metrics_raw_df[c].to_numpy(dtype=np.float64), ddof=1)) if n_counties >= 2 else np.nan
+        for c in metric_cols
+    }
+    px_weighted = {
+        c: _weighted_nanmean(metrics_raw_df[c].to_numpy(dtype=np.float64), w_px)
+        for c in metric_cols
+    }
+
+    rows = [
+        {
+            "Aggregation": "County Macro Mean (Unweighted — PRIMARY)",
+            **{c: round(macro_mean[c], 3) for c in metric_cols},
+            "N_Units": n_counties,
+        },
+        {
+            "Aggregation": "County Macro Median",
+            **{c: round(macro_median[c], 3) for c in metric_cols},
+            "N_Units": n_counties,
+        },
+        {
+            "Aggregation": "County Macro Std (Across Counties)",
+            **{c: round(macro_std[c], 3) for c in metric_cols},
+            "N_Units": n_counties,
+        },
+        {
+            "Aggregation": "County Pixel-Weighted Mean (Area-Weighted)",
+            **{c: round(px_weighted[c], 3) for c in metric_cols},
+            "N_Units": n_counties,
+        },
+        {
+            "Aggregation": "Pooled County-Months (Scatter Plot)",
+            **{c: round(pooled[c], 3) for c in metric_cols},
+            "N_Units": pooled["N"],
+        },
+    ]
+    summary_df = pd.DataFrame(rows)
+    summary_dict = {
+        "macro_mean": macro_mean,
+        "macro_median": macro_median,
+        "macro_std": macro_std,
+        "px_weighted": px_weighted,
+        "pooled": pooled,
+        "n_counties": n_counties,
+    }
+    return summary_df, summary_dict
 
 
 class DynamicSHAPWrapper(nn.Module):
@@ -420,13 +548,9 @@ class ModelEvaluator:
     ) -> Dict[str, Any]:
         """
         Evaluate on `split` ('test', 'val', or 'train').
-        Produces both:
-        - Pixel-level (pooled across all valid pixel-months): scatter plot,
-          RMSE, R², MAE, EVS, and 5-tier NDMA drought confusion matrix.
-        - County-level monthly spatial-mean aggregates: global & per-county
-          RMSE, R², MAE, EVS, time series, summary bars, scatter plot,
-          5-tier NDMA confusion matrix, and drought contingency triggers.
-        Set `run_shap=True` to also run SHAP attribution in the same call.
+        Saves county-level macro summaries (PRIMARY — NDMA administrative unit),
+        pooled county-month metrics, pooled pixel-month diagnostics, and
+        domain spatial-mean TS context together in `global_metrics.csv`.
         """
         model.eval()
         out_dir = self._get_out_dir(split)
@@ -508,7 +632,7 @@ class ModelEvaluator:
         pred_2d = pred_grid_3d.reshape(n_t, -1)
 
         # ------------------------------------------------------------------
-        # 1. Global Summary: All Pixel-Months (Pooled) + Spatial-Mean TS
+        # 1. Domain & Pooled Pixel Metrics
         # ------------------------------------------------------------------
         valid_global = np.isfinite(obs_2d) & np.isfinite(pred_2d)
         obs_vec = obs_2d[valid_global]
@@ -518,38 +642,81 @@ class ModelEvaluator:
         obs_ts, pred_ts, _ = compute_spatial_mean_series(obs_2d, pred_2d)
         ts_metrics = compute_core_metrics(obs_ts, pred_ts)
 
-        global_metrics_df = pd.DataFrame([
+        # ------------------------------------------------------------------
+        # 2. County-Level Monthly Spatial-Mean Metrics & Aggregations (PRIMARY)
+        # ------------------------------------------------------------------
+        county_metrics_df, county_df, county_summary_df, cty_sum = self.evaluate_counties(
+            obs_grid_3d=obs_grid_3d,
+            pred_grid_3d=pred_grid_3d,
+            eval_times=time_index,
+            county_masks_2d=county_masks_2d,
+            target_counties=active_counties,
+            global_rmse=ts_metrics["RMSE"],
+            out_dir=out_dir,
+            show_plots=show_plots,
+        )
+
+        # ------------------------------------------------------------------
+        # 3. Unified Summary Table (`global_metrics.csv`)
+        # ------------------------------------------------------------------
+        summary_rows: List[Dict[str, Any]] = []
+        if cty_sum:
+            for key, label, n_units in [
+                ("macro_mean", f"County Macro Mean — Unweighted PRIMARY ({split.upper()})", cty_sum["n_counties"]),
+                ("macro_median", f"County Macro Median ({split.upper()})", cty_sum["n_counties"]),
+                ("px_weighted", f"County Pixel-Weighted Mean ({split.upper()})", cty_sum["n_counties"]),
+                ("pooled", f"County-Months — Pooled Scatter ({split.upper()})", cty_sum["pooled"]["N"]),
+            ]:
+                m = cty_sum[key]
+                summary_rows.append({
+                    "Scope": label,
+                    "RMSE": round(m["RMSE"], 3),
+                    "R2": round(m["R2"], 3),
+                    "MAE": round(m["MAE"], 3),
+                    "EVS": round(m["EVS"], 3),
+                    "Bias": round(m["Bias"], 3),
+                    "r": round(m["r"], 3),
+                    "N_Units": int(n_units),
+                })
+
+        summary_rows.extend([
             {
                 "Scope": f"All Pixel-Months — Pooled ({split.upper()})",
                 "RMSE": round(px_metrics["RMSE"], 3),
                 "R2": round(px_metrics["R2"], 3),
                 "MAE": round(px_metrics["MAE"], 3),
                 "EVS": round(px_metrics["EVS"], 3),
+                "Bias": round(px_metrics["Bias"], 3),
+                "r": round(px_metrics["r"], 3),
                 "N_Units": px_metrics["N"],
             },
             {
-                "Scope": f"Global Spatial-Mean TS ({split.upper()})",
+                "Scope": f"Domain Spatial-Mean TS — Cross-County Avg ({split.upper()})",
                 "RMSE": round(ts_metrics["RMSE"], 3),
                 "R2": round(ts_metrics["R2"], 3),
                 "MAE": round(ts_metrics["MAE"], 3),
                 "EVS": round(ts_metrics["EVS"], 3),
+                "Bias": round(ts_metrics["Bias"], 3),
+                "r": round(ts_metrics["r"], 3),
                 "N_Units": ts_metrics["N"],
             },
         ])
+        global_metrics_df = pd.DataFrame(summary_rows)
         global_metrics_df.to_csv(out_dir / "global_metrics.csv", index=False)
 
         print(
             f"\n=== [{self.model_type.upper()} - {self.vci_short_name} "
             f"({split.upper()}, Lead {self.forecast_horizon}m)] "
-            f"Global Metrics (Pixel-Level Pooled & Spatial-Mean TS) ==="
+            f"Summary Metrics (County Macro Mean = PRIMARY NDMA Headline) ==="
         )
         print(global_metrics_df.to_string(index=False))
         print(
-            "(R² is computed relative to each subset's observed mean and equals sample-mean NSE.)\n"
+            "(R² is relative to each scope's observed mean and equals sample-mean NSE. "
+            "Domain Spatial-Mean TS cancels errors across counties.)\n"
         )
 
         # ------------------------------------------------------------------
-        # 2. Pixel-Level Scatter Plot & NDMA 5-Tier Drought Classification
+        # 4. Pixel-Level Scatter Plot & NDMA 5-Tier Drought Classification
         # ------------------------------------------------------------------
         px_class_metrics_df = pd.DataFrame()
         px_exact_acc = np.nan
@@ -574,21 +741,7 @@ class ModelEvaluator:
         )
 
         # ------------------------------------------------------------------
-        # 3. County-Level Monthly Spatial-Mean Metrics & Plots
-        # ------------------------------------------------------------------
-        county_metrics_df, county_df = self.evaluate_counties(
-            obs_grid_3d=obs_grid_3d,
-            pred_grid_3d=pred_grid_3d,
-            eval_times=time_index,
-            county_masks_2d=county_masks_2d,
-            target_counties=active_counties,
-            global_rmse=ts_metrics["RMSE"],
-            out_dir=out_dir,
-            show_plots=show_plots,
-        )
-
-        # ------------------------------------------------------------------
-        # 4. County-Aggregated Monthly NDMA Drought Classification & Scatter
+        # 5. County-Aggregated Monthly NDMA Classification & Scatter Plot
         # ------------------------------------------------------------------
         cty_class_metrics_df = pd.DataFrame()
         trigger_df = pd.DataFrame()
@@ -607,10 +760,10 @@ class ModelEvaluator:
                     include_triggers=True,
                 )
             )
-            self._plot_county_scatter(county_df, out_dir, split, show_plots)
+            self._plot_county_scatter(county_df, cty_sum, out_dir, split, show_plots)
 
         # ------------------------------------------------------------------
-        # 5. Optional One-Call SHAP Attribution & Table
+        # 6. Optional One-Call SHAP Attribution & Table
         # ------------------------------------------------------------------
         shap_df = None
         if run_shap:
@@ -641,6 +794,11 @@ class ModelEvaluator:
 
         print(f"Saved evaluation outputs & figures -> {out_dir}")
 
+        mm = cty_sum.get("macro_mean", {})
+        md = cty_sum.get("macro_median", {})
+        pw = cty_sum.get("px_weighted", {})
+        cp = cty_sum.get("pooled", {})
+
         return {
             "model_type": self.model_type,
             "experiment": self.experiment,
@@ -653,7 +811,24 @@ class ModelEvaluator:
             "active_dynamic_vars": loader.active_dynamic_vars,
             "active_static_vars": loader.active_static_vars,
             "teleconnection_vars": loader.teleconnection_vars,
-            # Global spatial-mean TS metrics
+            # PRIMARY: Unweighted county macro-mean metrics (mean of county spatial-mean metrics)
+            "county_macro_rmse": mm.get("RMSE", np.nan),
+            "county_macro_r2": mm.get("R2", np.nan),
+            "county_macro_mae": mm.get("MAE", np.nan),
+            "county_macro_evs": mm.get("EVS", np.nan),
+            "county_macro_bias": mm.get("Bias", np.nan),
+            "county_macro_r": mm.get("r", np.nan),
+            "county_macro_median_rmse": md.get("RMSE", np.nan),
+            "county_px_weighted_rmse": pw.get("RMSE", np.nan),
+            "county_px_weighted_r2": pw.get("R2", np.nan),
+            "county_px_weighted_mae": pw.get("MAE", np.nan),
+            # Pooled county-month metrics — exact match to scatter_county_mean.png
+            "county_pooled_rmse": cp.get("RMSE", np.nan),
+            "county_pooled_r2": cp.get("R2", np.nan),
+            "county_pooled_mae": cp.get("MAE", np.nan),
+            "county_pooled_evs": cp.get("EVS", np.nan),
+            "county_pooled_bias": cp.get("Bias", np.nan),
+            # Legacy keys preserved: Domain spatial-mean TS metrics (cross-county avg)
             "rmse": ts_metrics["RMSE"],
             "r2": ts_metrics["R2"],
             "mae": ts_metrics["MAE"],
@@ -671,6 +846,7 @@ class ModelEvaluator:
             "county_within_one_acc": cty_within_one_acc,
             # DataFrames & arrays
             "global_metrics": global_metrics_df,
+            "county_summary_metrics": county_summary_df,
             "county_metrics": county_metrics_df,
             "county_df": county_df,
             "pixel_class_metrics": px_class_metrics_df,
@@ -692,14 +868,15 @@ class ModelEvaluator:
         global_rmse: float,
         out_dir: Path,
         show_plots: bool = False,
-    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
         counties = [c for c in target_counties if c in county_masks_2d]
         if not counties:
             print("[Warning] No matching county masks available for evaluation.")
-            return pd.DataFrame(), pd.DataFrame()
+            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), {}
 
         ts_records: List[Dict[str, Any]] = []
-        metrics_rows: List[Dict[str, Any]] = []
+        raw_rows: List[Dict[str, Any]] = []
+        disp_rows: List[Dict[str, Any]] = []
 
         for cname in counties:
             mask_2d = county_masks_2d[cname]
@@ -720,42 +897,73 @@ class ModelEvaluator:
                 })
 
             m = compute_core_metrics(c_obs_ts, c_pred_ts)
-            metrics_rows.append({
+            zone = COUNTY_AEZ_MAP.get(cname, "Sub-Humid/Humid")
+            avg_px = float(n_px[active].mean())
+            tot_px_mo = int(n_px[active].sum())
+
+            raw_rows.append({
                 "County": cname,
-                "Zone": COUNTY_AEZ_MAP.get(cname, "Sub-Humid/Humid"),
+                "Zone": zone,
+                "RMSE": m["RMSE"],
+                "R2": m["R2"],
+                "MAE": m["MAE"],
+                "EVS": m["EVS"],
+                "Bias": m["Bias"],
+                "r": m["r"],
+                "Obs_Mean": m["Obs_Mean"],
+                "Pred_Mean": m["Pred_Mean"],
+                "Avg_Pixels": avg_px,
+                "Total_Pixel_Months": tot_px_mo,
+                "Months": m["N"],
+            })
+            disp_rows.append({
+                "County": cname,
+                "Zone": zone,
                 "RMSE": round(m["RMSE"], 3),
                 "R2": round(m["R2"], 3),
                 "MAE": round(m["MAE"], 3),
                 "EVS": round(m["EVS"], 3),
-                "Avg_Pixels": round(float(n_px[active].mean()), 1),
+                "Bias": round(m["Bias"], 3),
+                "r": round(m["r"], 3),
+                "Obs_Mean": round(m["Obs_Mean"], 3),
+                "Pred_Mean": round(m["Pred_Mean"], 3),
+                "Avg_Pixels": round(avg_px, 1),
                 "Months": m["N"],
             })
 
         county_df = pd.DataFrame(ts_records)
-        metrics_df = pd.DataFrame(metrics_rows)
+        metrics_raw_df = pd.DataFrame(raw_rows)
+        metrics_df = pd.DataFrame(disp_rows)
         if metrics_df.empty:
             print("[Warning] Counties had zero finite pixel-month pairs in this split.")
-            return metrics_df, county_df
+            return metrics_df, county_df, pd.DataFrame(), {}
+
+        # Compute exact unrounded macro mean, median, std, pixel-weighted mean, and pooled county-months
+        summary_df, summary_dict = summarize_county_metrics(metrics_raw_df, county_df)
 
         county_df.to_csv(out_dir / "county_timeseries.csv", index=False)
         metrics_df.to_csv(out_dir / "county_metrics.csv", index=False)
+        summary_df.to_csv(out_dir / "county_summary_metrics.csv", index=False)
 
         print(
             f"=== [{self.model_type.upper()} - {self.vci_short_name} (Lead {self.forecast_horizon}m)] "
             f"County Spatial-Mean Time-Series Metrics ==="
         )
         print(metrics_df.to_string(index=False))
-        print(
-            f"\nUnweighted County Mean -> "
-            f"RMSE: {metrics_df['RMSE'].mean():.3f} | "
-            f"R²: {metrics_df['R2'].mean():.3f} | "
-            f"MAE: {metrics_df['MAE'].mean():.3f} | "
-            f"EVS: {metrics_df['EVS'].mean():.3f}\n"
-        )
+        print("\n--- County Summary Aggregations ---")
+        print(summary_df.to_string(index=False))
+        print()
 
         self._plot_county_timeseries(county_df, metrics_df, out_dir, show_plots)
-        self._plot_county_metrics_summary(global_rmse, metrics_df, out_dir, show_plots)
-        return metrics_df, county_df
+        self._plot_county_metrics_summary(
+            macro_rmse=summary_dict["macro_mean"]["RMSE"],
+            px_weighted_rmse=summary_dict["px_weighted"]["RMSE"],
+            global_rmse=global_rmse,
+            county_metrics_df=metrics_raw_df,
+            out_dir=out_dir,
+            show_plots=show_plots,
+        )
+        return metrics_df, county_df, summary_df, summary_dict
 
     def _evaluate_ndma_classes(
         self,
@@ -922,9 +1130,8 @@ class ModelEvaluator:
         if shap_vals.ndim == 4:
             shap_vals = shap_vals.squeeze(-1)
 
-        # Mean |SHAP| per (lag, feature) and overall across lags
-        abs_by_lag = np.mean(np.abs(shap_vals), axis=0)  # (seq_len, dynamic_dim)
-        mean_abs_shap = np.mean(abs_by_lag, axis=0)       # (dynamic_dim,)
+        abs_by_lag = np.mean(np.abs(shap_vals), axis=0)
+        mean_abs_shap = np.mean(abs_by_lag, axis=0)
 
         df = pd.DataFrame({
             "feature": dyn_names,
@@ -947,7 +1154,6 @@ class ModelEvaluator:
         df.insert(0, "rank", np.arange(1, len(df) + 1))
         df.to_csv(out_dir / "shap_dynamic_ranking.csv", index=False)
 
-        # Per-lag Shapley table: rows = features, columns = lag_t-seq_len .. lag_t-1
         lag_cols = [f"lag_t-{seq_len - i}" for i in range(seq_len)]
         lag_df = pd.DataFrame(abs_by_lag_filt.T, columns=lag_cols)
         lag_df.insert(0, "feature", df["feature"].values)
@@ -1030,9 +1236,9 @@ class ModelEvaluator:
             label=f"{self.model_type.upper()} Forecast ({self.forecast_horizon}-mo lead)",
         )
         ax.set_title(
-            f"Global Spatial-Mean ({split.upper()})  |  RMSE = {metrics['RMSE']:.2f}%  |  "
+            f"Domain Spatial-Mean TS — Cross-County Avg ({split.upper()})  |  RMSE = {metrics['RMSE']:.2f}%  |  "
             f"R² = {metrics['R2']:.3f}  |  MAE = {metrics['MAE']:.2f}%  |  EVS = {metrics['EVS']:.3f}",
-            fontsize=10.8,
+            fontsize=10.4,
             fontweight="bold",
         )
         ax.set_ylabel(self.target_display)
@@ -1085,8 +1291,8 @@ class ModelEvaluator:
             ax.set_title(
                 f"{cname} ({row_m['Zone']})  |  RMSE = {row_m['RMSE']:.2f}%  |  "
                 f"R² = {row_m['R2']:.3f}  |  MAE = {row_m['MAE']:.2f}%  |  "
-                f"EVS = {row_m['EVS']:.3f}",
-                fontsize=9.3,
+                f"Bias = {row_m['Bias']:+.2f}%",
+                fontsize=9.2,
                 fontweight="bold",
             )
             ax.set_ylabel(self.target_display)
@@ -1112,6 +1318,8 @@ class ModelEvaluator:
 
     def _plot_county_metrics_summary(
         self,
+        macro_rmse: float,
+        px_weighted_rmse: float,
         global_rmse: float,
         county_metrics_df: pd.DataFrame,
         out_dir: Path,
@@ -1125,19 +1333,25 @@ class ModelEvaluator:
         h = 0.36
 
         fig, axes = plt.subplots(
-            1, 2, figsize=(14.4, max(4.8, 0.56 * len(cdf))), dpi=220,
-            gridspec_kw={"width_ratios": [1.15, 1.0]},
+            1, 2, figsize=(14.6, max(4.9, 0.56 * len(cdf))), dpi=220,
+            gridspec_kw={"width_ratios": [1.18, 1.0]},
         )
 
-        # Panel A: County Spatial-Mean RMSE & MAE
+        # Panel A: County Spatial-Mean RMSE & MAE with County Mean reference lines
         ax = axes[0]
         ax.barh(y_pos + h / 2, cdf["RMSE"], height=h, color="#1D4ED8", label="RMSE (%)", zorder=3)
         ax.barh(y_pos - h / 2, cdf["MAE"], height=h, color="#60A5FA", label="MAE (%)", zorder=3)
-        if np.isfinite(global_rmse):
+        if np.isfinite(macro_rmse):
             ax.axvline(
-                global_rmse, color="#0F172A", linestyle="--", linewidth=1.25,
-                label=f"Global Spatial-Mean RMSE ({global_rmse:.2f}%)", zorder=4,
+                macro_rmse, color="#0F172A", linestyle="--", linewidth=1.35,
+                label=f"County Macro Mean RMSE ({macro_rmse:.2f}%)", zorder=4,
             )
+        if np.isfinite(px_weighted_rmse):
+            ax.axvline(
+                px_weighted_rmse, color="#0D9488", linestyle=":", linewidth=1.35,
+                label=f"Pixel-Weighted County RMSE ({px_weighted_rmse:.2f}%)", zorder=4,
+            )
+
         max_err = max(float(cdf["RMSE"].max()), 1.0)
         for i, row in cdf.iterrows():
             ax.text(
@@ -1151,7 +1365,10 @@ class ModelEvaluator:
                 zorder=5, bbox=dict(boxstyle="square,pad=0.08", facecolor="#FFFFFF", edgecolor="none", alpha=0.9),
             )
         ax.set_yticks(y_pos)
-        ax.set_yticklabels([f"{r.County} ({r.Zone})" for r in cdf.itertuples()], fontsize=8.4)
+        ax.set_yticklabels(
+            [f"{r.County} ({r.Zone}, {r.Avg_Pixels:.0f} px)" for r in cdf.itertuples()],
+            fontsize=8.2,
+        )
         ax.set_xlim(0, max_err * 1.18)
         ax.set_xlabel(f"Error ({self.target_display})", fontsize=9.2, fontweight="bold")
         ax.set_title("A. County Spatial-Mean RMSE & MAE", fontsize=10.5, fontweight="bold", pad=10)
@@ -1159,7 +1376,7 @@ class ModelEvaluator:
         ax.spines[["top", "right"]].set_visible(False)
         ax.legend(
             loc="upper center", bbox_to_anchor=(0.48, -0.15),
-            ncol=2, fontsize=7.8, frameon=True, edgecolor="#CBD5E1",
+            ncol=2, fontsize=7.6, frameon=True, edgecolor="#CBD5E1",
         )
 
         # Panel B: County Spatial-Mean R² vs. EVS
@@ -1204,12 +1421,16 @@ class ModelEvaluator:
             ncol=2, fontsize=8.0, frameon=True, edgecolor="#CBD5E1",
         )
 
+        domain_note = (
+            f"  |  (Ref: Cross-county Domain TS RMSE = {global_rmse:.2f}%)"
+            if np.isfinite(global_rmse) else ""
+        )
         fig.suptitle(
             f"[{self.model_type.upper()} — {self.vci_short_name} | {self.forecast_horizon}-Mo Lead] "
-            "County Spatial-Mean Time-Series Metrics",
-            fontsize=12.0, fontweight="bold", y=0.98,
+            f"County Spatial-Mean Time-Series Metrics{domain_note}",
+            fontsize=11.4, fontweight="bold", y=0.98,
         )
-        plt.subplots_adjust(wspace=0.14, bottom=0.22, top=0.86)
+        plt.subplots_adjust(wspace=0.14, bottom=0.23, top=0.86)
         _finalize_figure(fig, out_dir / "county_metrics_summary.png", show_plots)
 
     def _plot_pixel_scatter(
@@ -1263,33 +1484,74 @@ class ModelEvaluator:
     def _plot_county_scatter(
         self,
         county_df: pd.DataFrame,
+        cty_sum: Dict[str, Any],
         out_dir: Path,
         split: str,
         show_plots: bool = False,
     ) -> None:
+        """
+        Scatter of pooled `(county, month)` spatial-mean pairs colored by county,
+        showing BOTH the 1:1 reference line and an OLS linear fit, and printing
+        both Pooled County-Month metrics and Macro Mean/Median County RMSE.
+        """
         obs = county_df["obs"].to_numpy(dtype=np.float64)
         pred = county_df["pred"].to_numpy(dtype=np.float64)
-        m = compute_core_metrics(obs, pred)
+        m = cty_sum.get("pooled") if cty_sum else compute_core_metrics(obs, pred)
+        mm = cty_sum.get("macro_mean", {}) if cty_sum else {}
+        md = cty_sum.get("macro_median", {}) if cty_sum else {}
 
         lo = min(0.0, float(np.nanmin(obs)), float(np.nanmin(pred))) - 2.0
         hi = max(100.0, float(np.nanmax(obs)), float(np.nanmax(pred))) + 2.0
 
-        fig, ax = plt.subplots(figsize=(6.8, 6.2), dpi=220)
-        ax.scatter(obs, pred, s=26, alpha=0.68, color="#2563EB", edgecolors="#FFFFFF", linewidths=0.4)
-        ax.plot([lo, hi], [lo, hi], "r--", linewidth=1.3, label="1:1 Line")
+        fig, ax = plt.subplots(figsize=(8.2, 6.4), dpi=220)
+        counties = county_df["county"].unique().tolist()
+        cmap = plt.get_cmap("tab10" if len(counties) <= 10 else "tab20")
+        for idx, cname in enumerate(counties):
+            sub = county_df[county_df["county"] == cname]
+            ax.scatter(
+                sub["obs"], sub["pred"],
+                s=26, alpha=0.72, color=cmap(idx),
+                edgecolors="#FFFFFF", linewidths=0.35, label=cname,
+            )
+
+        # 1:1 reference line
+        ax.plot([lo, hi], [lo, hi], "r--", linewidth=1.3, label="1:1 Line (y = x)")
+
+        # OLS regression line (clearly distinguished from 1:1 line)
+        valid = np.isfinite(obs) & np.isfinite(pred)
+        if np.sum(valid) >= 2 and np.var(obs[valid]) > _VAR_EPS:
+            slope, intercept = np.polyfit(obs[valid], pred[valid], 1)
+            xs = np.array([lo, hi])
+            ax.plot(
+                xs, slope * xs + intercept,
+                color="#0F172A", linewidth=1.5, linestyle="-",
+                label=f"OLS Fit (y = {slope:.2f}x {intercept:+.2f})",
+            )
+
         ax.set_xlim(lo, hi)
         ax.set_ylim(lo, hi)
         ax.set_aspect("equal", adjustable="box")
         ax.set_xlabel(f"Observed County-Mean {self.target_display}")
         ax.set_ylabel(f"Predicted County-Mean {self.target_display}")
+
+        macro_line = ""
+        if mm:
+            macro_line = (
+                f"\nMacro County Mean RMSE = {mm['RMSE']:.2f}% (Median {md['RMSE']:.2f}%, R² = {mm['R2']:.3f})"
+            )
         ax.set_title(
             f"[{self.model_type.upper()} | {self.forecast_horizon}-Mo Lead] "
             f"County-Month Scatter ({split.upper()}, N={m['N']})\n"
-            f"RMSE = {m['RMSE']:.2f}% | MAE = {m['MAE']:.2f}% | R² = {m['R2']:.3f} | EVS = {m['EVS']:.3f}",
-            fontsize=10.0,
+            f"Pooled: RMSE = {m['RMSE']:.2f}% | MAE = {m['MAE']:.2f}% | "
+            f"R² = {m['R2']:.3f} | EVS = {m['EVS']:.3f} | Bias = {m['Bias']:+.2f}%"
+            f"{macro_line}",
+            fontsize=9.2,
             fontweight="bold",
         )
-        ax.legend(loc="upper left", fontsize=8.5)
+        ax.legend(
+            loc="center left", bbox_to_anchor=(1.02, 0.5),
+            fontsize=7.6, frameon=True, edgecolor="#CBD5E1",
+        )
         ax.grid(True, linestyle=":", alpha=0.45)
         ax.spines[["top", "right"]].set_visible(False)
         fig.tight_layout()
@@ -1321,7 +1583,6 @@ class ModelEvaluator:
 
         fig, axes = plt.subplots(1, 2, figsize=(13.2, 5.5), dpi=220)
 
-        # Left: Raw counts (sqrt color stretch so rare drought tiers stay visible)
         ax = axes[0]
         vmax_sqrt = max(1.0, float(np.sqrt(cm_cnt.max())))
         ax.imshow(np.sqrt(cm_cnt), cmap="Blues", aspect="auto", vmin=0.0, vmax=vmax_sqrt)
@@ -1341,7 +1602,6 @@ class ModelEvaluator:
         ax.set_ylabel("Observed NDMA Class", fontweight="bold")
         ax.set_title(f"{unit_title} Counts (N = {cm_cnt.sum():,})", fontweight="bold")
 
-        # Right: Row-normalized recall (%)
         ax = axes[1]
         im = ax.imshow(cm_pct, cmap="YlGnBu", aspect="auto", vmin=0.0, vmax=100.0)
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Row Share (%)")
